@@ -8,7 +8,7 @@ import { AgentService } from './domain/agents.js';
 import { Bus } from './domain/bus.js';
 import { Engine } from './domain/engine.js';
 import { Queries } from './domain/queries.js';
-import { createRedis, Presence, WebhookDedup } from './infra/redis.js';
+import { createRedis, Presence } from './infra/redis.js';
 import { registerRoutes } from './http/routes.js';
 import { Gateway } from './realtime/gateway.js';
 import { SimulatedProvider } from './telephony/simulated-provider.js';
@@ -44,11 +44,10 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   await migrate(db);
   const redis = createRedis(config.REDIS_URL);
   const presence = new Presence(redis, config.PRESENCE_TTL_MS);
-  const dedup = new WebhookDedup(redis);
   const bus = new Bus();
 
   let provider!: TelephonyProvider;
-  const engine = new Engine({ db, bus, presence, dedup, config, log: http.log, provider: () => provider });
+  const engine = new Engine({ db, bus, presence, config, log: http.log, provider: () => provider });
   provider = new SimulatedProvider({
     secret: config.WEBHOOK_SECRET,
     bridgeMinMs: config.SIM_BRIDGE_MIN_MS,

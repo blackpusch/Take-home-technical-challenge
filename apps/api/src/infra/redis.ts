@@ -54,23 +54,3 @@ export class Presence {
     return agentIds.filter((_, i) => Number(results[i]?.[1] ?? 0) > 0);
   }
 }
-
-/**
- * Redis guarda una marca tras el COMMIT. Si existe, se consulta la fila en webhook_events
- * para descartar el duplicado. Su clave primaria garantiza la idempotencia entre entregas simultáneas.
- */
-export class WebhookDedup {
-  constructor(private redis: Redis, private ttlSeconds = 86_400) {}
-
-  private key(provider: string, eventId: string) {
-    return `webhook:${provider}:${eventId}`;
-  }
-
-  async hasMark(provider: string, eventId: string): Promise<boolean> {
-    return (await this.redis.exists(this.key(provider, eventId))) === 1;
-  }
-
-  async markConfirmed(provider: string, eventId: string): Promise<void> {
-    await this.redis.set(this.key(provider, eventId), '1', 'EX', this.ttlSeconds);
-  }
-}

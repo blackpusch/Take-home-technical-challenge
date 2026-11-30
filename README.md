@@ -85,7 +85,7 @@ Las pruebas corren contra PostgreSQL y Redis **reales**, porque lo que hay que d
 | 2. Alta concurrencia | `load.test.ts` y `scripts/load-test.ts` | 100 webhooks simultáneos con 20 agentes compitiendo: todas atendidas, ninguna asignada dos veces. La versión de 500 llamadas está en [LOAD_TEST.md](docs/LOAD_TEST.md). |
 | 3. Desconexión de un agente | `disconnect.test.ts` | Antes de aceptar: su oferta se pierde y otro la toma. Después de aceptar: la llamada sigue suya y la recupera al reconectarse. Período de gracia antes de pasar a desconectado. |
 | 4. Latencia | `latency.test.ts` | Se mide por agente cuánto tardó en llegarle la oferta; el más lento pierde frente al más rápido y queda registrado. |
-| 5. Webhooks duplicados | `webhooks.test.ts` | Mismo evento 2 y 10 veces a la vez: una sola llamada. Reintento con otro ID de evento: no duplica. Si Redis pierde la marca, PostgreSQL bloquea igual. Firma inválida: 401. |
+| 5. Webhooks duplicados | `webhooks.test.ts` | Mismo evento 2 y 10 veces a la vez: una sola llamada. Reintento con otro ID de evento: no duplica. Evento que llega antes que su llamada: 503 y se procesa en el reintento. Firma inválida: 401. |
 | 6. Ningún agente disponible | `no-agents.test.ts` | La llamada espera en cola, suena cuando aparece un agente elegible, respeta el orden de llegada y se cierra al vencer la espera. |
 | Ciclo de vida completo | `lifecycle.test.ts` | Timbre vencido, prospecto que cuelga mientras suena, cruce entre aceptar y colgar, rechazos, fallo del proveedor, recuperación tras reinicio. |
 
@@ -105,7 +105,7 @@ Resultados medidos: 500 de 500 llamadas completadas, **0 asignaciones duplicadas
 | Backend | Node.js 22, TypeScript, Fastify 5 | Un solo lenguaje con el frontend; Node sostiene muchas conexiones abiertas con poca memoria |
 | Tiempo real | Socket.IO con adaptador de Redis | Salas por agente, confirmaciones (acks), reconexión y varias instancias, ya resueltos |
 | Base relacional | PostgreSQL 16 | Fuente de verdad. Transacciones y `UPDATE` condicionales sostienen la asignación única |
-| Base no relacional | Redis 7 | Presencia de agentes con expiración, deduplicación de webhooks y pub/sub entre instancias |
+| Base no relacional | Redis 7 | Presencia de agentes con expiración y pub/sub entre instancias |
 | Validación | Zod | Valida configuración, webhooks y payloads de socket en un solo lugar |
 | Frontend | React 19, Vite | Panel en tiempo real con build estático |
 | Pruebas | Vitest | Rápido, con TypeScript nativo; corre contra servicios reales |
@@ -121,7 +121,7 @@ apps/api/
   src/realtime/gateway.ts      Socket.IO: autenticación, salas, presencia
   src/http/routes.ts           REST, webhooks y simulador
   src/telephony/               interfaz del proveedor y proveedor simulado
-  src/infra/redis.ts           presencia y deduplicación
+  src/infra/redis.ts           presencia de agentes
   migrations/001_init.sql      esquema, índices únicos de seguridad
   test/                        pruebas de los 6 escenarios y de las carreras corregidas
   scripts/load-test.ts         simulación de 500 llamadas

@@ -1,7 +1,7 @@
 import type { FastifyBaseLogger } from 'fastify';
 import type { Config } from '../config.js';
 import { withTx, type Db, type Tx } from '../db/pool.js';
-import type { Presence, WebhookDedup } from '../infra/redis.js';
+import type { Presence } from '../infra/redis.js';
 import type { TelephonyProvider } from '../telephony/provider.js';
 import { AGENT_COLUMNS } from './agents.js';
 import type { Bus, BusEvents } from './bus.js';
@@ -65,7 +65,6 @@ export interface EngineDeps {
   db: Db;
   bus: Bus;
   presence: Presence;
-  dedup: WebhookDedup;
   config: Config;
   log: FastifyBaseLogger;
   provider: () => TelephonyProvider;
@@ -215,17 +214,10 @@ export class Engine {
 
   /**
    * Punto de entrada de todos los eventos del proveedor.
-   * Idempotente: el mismo evento (o la misma llamada) nunca se procesa dos veces.
+   * Idempotente: el mismo evento (o la misma llamada) nunca se procesa dos veces. Lo garantizan
+   * la clave primaria de webhook_events y UNIQUE (provider, provider_call_id) de calls.
    */
   async ingest(event: ProviderEvent): Promise<IngestResult> {
-    if (await this.d.dedup.hasMark(event.provider, event.eventId)) {
-      const { rowCount } = await this.d.db.query(
-        'SELECT 1 FROM webhook_events WHERE provider = $1 AND event_id = $2',
-        [event.provider, event.eventId],
-      );
-      if (rowCount) return { status: 'duplicate', callId: null };
-    }
-
     return this.run(async (c) => {
       // Un evento de una llamada que todavía no existe (el proveedor lo entregó antes que
       // call.incoming) no se registra: así su reintento se procesa en vez de tomarse por duplicado.
@@ -244,7 +236,6 @@ export class Engine {
         [event.provider, event.eventId, event.type],
       );
       if (!rowCount) return { status: 'duplicate', callId: callId ?? null } as const;
-      c.then(() => this.d.dedup.markConfirmed(event.provider, event.eventId));
 
       if (event.type === 'call.incoming') return this.onIncoming(c, event);
       callId = callId!;
