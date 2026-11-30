@@ -149,35 +149,36 @@ export class Engine {
    * Idempotente: el mismo evento (o la misma llamada) nunca se procesa dos veces.
    */
   async ingest(event: ProviderEvent): Promise<IngestResult> {
-    const fresh = await this.d.dedup.claim(event.provider, event.eventId);
-    if (!fresh) return { status: 'duplicate', callId: null };
-    try {
-      return await this.run(async (c) => {
-        const { rowCount } = await c.tx.query(
-          'INSERT INTO webhook_events (provider, event_id, type) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
-          [event.provider, event.eventId, event.type],
-        );
-        if (!rowCount) return { status: 'duplicate', callId: null } as const;
-
-        if (event.type === 'call.incoming') return this.onIncoming(c, event);
-
-        const { rows } = await c.tx.query<{ id: string }>(
-          'SELECT id FROM calls WHERE provider = $1 AND provider_call_id = $2',
-          [event.provider, event.providerCallId],
-        );
-        const callId = rows[0]?.id;
-        if (!callId) return { status: 'unknown_call' } as const;
-
-        if (event.type === 'call.hangup') await this.onProspectHangup(c, callId);
-        else if (event.type === 'call.bridged') await this.onBridged(c, callId);
-        else await this.onBridgeFailed(c, callId, event.reason ?? 'bridge_failed');
-        return { status: 'processed', callId } as const;
-      });
-    } catch (err) {
-      // Si falló el procesamiento, liberamos la marca para que el reintento del proveedor sí entre.
-      await this.d.dedup.release(event.provider, event.eventId).catch(() => undefined);
-      throw err;
+    if (await this.d.dedup.hasMark(event.provider, event.eventId)) {
+      const { rowCount } = await this.d.db.query(
+        'SELECT 1 FROM webhook_events WHERE provider = $1 AND event_id = $2',
+        [event.provider, event.eventId],
+      );
+      if (rowCount) return { status: 'duplicate', callId: null };
     }
+
+    return this.run(async (c) => {
+      const { rowCount } = await c.tx.query(
+        'INSERT INTO webhook_events (provider, event_id, type) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+        [event.provider, event.eventId, event.type],
+      );
+      if (!rowCount) return { status: 'duplicate', callId: null } as const;
+      c.then(() => this.d.dedup.markConfirmed(event.provider, event.eventId));
+
+      if (event.type === 'call.incoming') return this.onIncoming(c, event);
+
+      const { rows } = await c.tx.query<{ id: string }>(
+        'SELECT id FROM calls WHERE provider = $1 AND provider_call_id = $2',
+        [event.provider, event.providerCallId],
+      );
+      const callId = rows[0]?.id;
+      if (!callId) return { status: 'unknown_call' } as const;
+
+      if (event.type === 'call.hangup') await this.onProspectHangup(c, callId);
+      else if (event.type === 'call.bridged') await this.onBridged(c, callId);
+      else await this.onBridgeFailed(c, callId, event.reason ?? 'bridge_failed');
+      return { status: 'processed', callId } as const;
+    });
   }
 
   private async onIncoming(c: TxContext, e: Extract<ProviderEvent, { type: 'call.incoming' }>): Promise<IngestResult> {

@@ -56,9 +56,8 @@ export class Presence {
 }
 
 /**
- * Primera capa de idempotencia de webhooks: SET NX con expiración.
- * Responde en microsegundos y corta los reintentos del proveedor antes de tocar PostgreSQL.
- * La garantía definitiva es la clave primaria de webhook_events (segunda capa).
+ * Redis guarda una marca tras el COMMIT. Si existe, se consulta la fila en webhook_events
+ * para descartar el duplicado. Su clave primaria garantiza la idempotencia entre entregas simultáneas.
  */
 export class WebhookDedup {
   constructor(private redis: Redis, private ttlSeconds = 86_400) {}
@@ -67,14 +66,11 @@ export class WebhookDedup {
     return `webhook:${provider}:${eventId}`;
   }
 
-  /** true si es la primera vez que vemos el evento. */
-  async claim(provider: string, eventId: string): Promise<boolean> {
-    const res = await this.redis.set(this.key(provider, eventId), '1', 'EX', this.ttlSeconds, 'NX');
-    return res === 'OK';
+  async hasMark(provider: string, eventId: string): Promise<boolean> {
+    return (await this.redis.exists(this.key(provider, eventId))) === 1;
   }
 
-  /** Libera la marca si el procesamiento falló, para que el reintento del proveedor sí se procese. */
-  async release(provider: string, eventId: string): Promise<void> {
-    await this.redis.del(this.key(provider, eventId));
+  async markConfirmed(provider: string, eventId: string): Promise<void> {
+    await this.redis.set(this.key(provider, eventId), '1', 'EX', this.ttlSeconds);
   }
 }

@@ -3,7 +3,8 @@
  * En el simulador, la entrada de llamadas hace las veces de webhook del proveedor.
  */
 import { Redis } from 'ioredis';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebhookDedup } from '../src/infra/redis.js';
 import { incomingEvent, postWebhook, startApp, stopApp, type TestContext } from './helpers.js';
 
 const { provider: _p, ...base } = incomingEvent();
@@ -24,6 +25,52 @@ describe('webhooks del proveedor', () => {
   });
 
   const callCount = async () => (await ctx.app.db.query('SELECT count(*)::int AS n FROM calls')).rows[0].n as number;
+
+  it('confirma el evento antes de marcarlo y acepta el webhook aunque falle la escritura en Redis', async () => {
+    const body = webhookBody();
+    let eventoConfirmado = false;
+    const marca = vi.spyOn(WebhookDedup.prototype, 'markConfirmed').mockImplementationOnce(async (provider, eventId) => {
+      // Una consulta desde el pool solo puede ver la fila después del COMMIT.
+      const result = await ctx.app.db.query('SELECT 1 FROM webhook_events WHERE provider = $1 AND event_id = $2', [provider, eventId]);
+      eventoConfirmado = result.rowCount === 1;
+      throw new Error('fallo de escritura de prueba');
+    });
+    try {
+      const respuesta = await postWebhook(ctx, body);
+      expect(eventoConfirmado).toBe(true);
+      expect(respuesta.status).toBe(200);
+      expect((await respuesta.json()).status).toBe('processed');
+      expect((await (await postWebhook(ctx, body)).json()).status).toBe('duplicate');
+      expect(await callCount()).toBe(1);
+    } finally {
+      marca.mockRestore();
+    }
+  });
+
+  it('procesa el reintento si Redis tiene una marca huérfana y crea una sola llamada', async () => {
+    const body = webhookBody();
+    const redis = new Redis(ctx.config.REDIS_URL);
+    try {
+      await redis.set(`webhook:simulator:${body.eventId}`, '1', 'EX', 86_400);
+    } finally {
+      redis.disconnect();
+    }
+
+    const response = await postWebhook(ctx, body);
+    expect(response.status).toBe(200);
+    expect((await response.json()).status).toBe('processed');
+    expect(await callCount()).toBe(1);
+    const evento = await ctx.app.db.query(
+      'SELECT 1 FROM webhook_events WHERE provider = $1 AND event_id = $2',
+      ['simulator', body.eventId],
+    );
+    expect(evento.rowCount).toBe(1);
+
+    const replay = await postWebhook(ctx, body);
+    expect(replay.status).toBe(200);
+    expect((await replay.json()).status).toBe('duplicate');
+    expect(await callCount()).toBe(1);
+  });
 
   it('el mismo webhook enviado dos veces a la vez crea una sola llamada', async () => {
     const body = webhookBody();

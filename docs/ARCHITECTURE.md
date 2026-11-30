@@ -32,7 +32,7 @@ flowchart LR
     WH --> ADP --> ENG
     ENG -- "bridge() / hangup()" --> ADP -- "API del proveedor" --> SIM
     ENG <--> PG
-    ENG -- "SET NX, presencia" --> RD
+    ENG -- "marcas de webhooks confirmados, presencia" --> RD
     SWP --> ENG
     ENG -- "después de cada COMMIT" --> BUS --> GW
     GW <-- "Redis adapter" --> RD
@@ -45,7 +45,7 @@ flowchart LR
 ### El recorrido de una llamada
 
 1. El proveedor envía `call.incoming`. El webhook verifica la firma HMAC, valida el payload y lo traduce a un evento normalizado.
-2. El motor marca el evento como visto en Redis (`SET NX`) y, en una transacción, lo registra en `webhook_events` e inserta la llamada. Responde 200 en ese momento.
+2. El motor consulta Redis como atajo para los eventos ya confirmados. Si encuentra una marca, verifica que PostgreSQL tenga la fila en `webhook_events` antes de responder 200 con `duplicate`. Si falta la marca o la fila, intenta registrar el evento y crear la llamada en una sola transacción. La clave primaria de `webhook_events` impide procesar dos veces el mismo evento y la restricción `UNIQUE (provider, provider_call_id)` de `calls` impide crear dos llamadas aunque cambie el ID del evento. Tras el `COMMIT` que registra el evento, el motor escribe la marca en Redis con una vigencia de 24 horas y responde 200.
 3. El despacho corre en segundo plano, con concurrencia limitada. Elige agentes libres, crea las ofertas y pasa la llamada a `ringing`.
 4. Después del `COMMIT`, el motor publica en el bus. El gateway emite `call.offer` a la sala de cada agente elegido y actualiza el panel.
 5. El navegador del agente confirma la recepción (`offer.delivered`) y el agente reclama la llamada (`call.claim`). Gana una sola transacción.
@@ -64,7 +64,7 @@ El detalle de estados, tiempos y reglas está en [DESIGN.md](DESIGN.md).
 | HTTP | Fastify 5 | Rápido, con validación y plugins de seguridad maduros (helmet, rate limit, CORS) | Express: más lento y sin tipado propio |
 | Tiempo real | Socket.IO | Salas, confirmaciones (acks), reconexión y adaptador de Redis para varias instancias, ya resueltos | WebSocket nativo: habría que reimplementar salas, acks y reconexión |
 | Fuente de verdad | PostgreSQL 16 | Transacciones, bloqueos de fila y `UPDATE` condicionales: la garantía de asignación única queda en la base de datos | Redis con Lua: rápido, pero sin durabilidad fuerte ni consultas para el histórico |
-| Estado efímero | Redis 7 | Presencia con expiración automática, deduplicación en microsegundos y pub/sub entre instancias | Tabla en PostgreSQL: escrituras de latido constantes sobre la base principal |
+| Estado efímero | Redis 7 | Presencia con expiración automática, marcas de webhooks confirmados y pub/sub entre instancias | Tabla en PostgreSQL: escrituras de latido constantes sobre la base principal |
 | Frontend | React 19 + Vite | Arranque instantáneo en desarrollo y build estático servible por nginx | Next.js: más pesado para un panel sin SEO |
 | Pruebas | Vitest contra PostgreSQL y Redis reales | Lo que hay que demostrar es concurrencia real; un mock no bloquea filas | Mocks: probarían la lógica, no la garantía |
 
@@ -93,7 +93,7 @@ El webhook responde apenas guarda la llamada, como espera cualquier proveedor. E
 | Webhook con firma inválida | 401, no se procesa |
 | Webhook con payload inválido | 400, no se procesa |
 | Webhook duplicado (mismo evento o misma llamada) | 200 con `status: duplicate`, para que el proveedor deje de reintentar |
-| Falla al procesar un webhook | Se libera la marca de Redis y se responde 500: el reintento del proveedor sí se procesa |
+| Falla al procesar un webhook | Si la transacción falla, se revierte y el webhook responde 500. En el reintento, el motor procesa el evento aunque exista una marca huérfana en Redis. Si falla la escritura de la marca tras el `COMMIT`, el motor registra el error y responde 200. |
 | Deadlock o conflicto de serialización en PostgreSQL | Reintento automático, hasta 5 veces, con espera aleatoria; queda contado en las métricas |
 | Agente se desconecta con una oferta pendiente | La oferta pasa a `lost` al instante; la llamada sigue sonando en otros o vuelve a la cola |
 | Agente se desconecta en llamada | La llamada sigue (el audio no pasa por el WebSocket); al reconectarse recibe `agent.sync` con su llamada |
