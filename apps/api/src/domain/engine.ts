@@ -182,21 +182,27 @@ export class Engine {
     }
 
     return this.run(async (c) => {
+      // Un evento de una llamada que todavía no existe (el proveedor lo entregó antes que
+      // call.incoming) no se registra: así su reintento se procesa en vez de tomarse por duplicado.
+      let callId: string | undefined;
+      if (event.type !== 'call.incoming') {
+        const { rows } = await c.tx.query<{ id: string }>(
+          'SELECT id FROM calls WHERE provider = $1 AND provider_call_id = $2',
+          [event.provider, event.providerCallId],
+        );
+        callId = rows[0]?.id;
+        if (!callId) return { status: 'unknown_call' } as const;
+      }
+
       const { rowCount } = await c.tx.query(
         'INSERT INTO webhook_events (provider, event_id, type) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
         [event.provider, event.eventId, event.type],
       );
-      if (!rowCount) return { status: 'duplicate', callId: null } as const;
+      if (!rowCount) return { status: 'duplicate', callId: callId ?? null } as const;
       c.then(() => this.d.dedup.markConfirmed(event.provider, event.eventId));
 
       if (event.type === 'call.incoming') return this.onIncoming(c, event);
-
-      const { rows } = await c.tx.query<{ id: string }>(
-        'SELECT id FROM calls WHERE provider = $1 AND provider_call_id = $2',
-        [event.provider, event.providerCallId],
-      );
-      const callId = rows[0]?.id;
-      if (!callId) return { status: 'unknown_call' } as const;
+      callId = callId!;
 
       if (event.type === 'call.hangup') await this.onProspectHangup(c, callId);
       else if (event.type === 'call.bridged') await this.onBridged(c, callId);

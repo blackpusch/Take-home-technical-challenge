@@ -106,8 +106,16 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
     } catch {
       return reply.code(400).send({ error: 'invalid_payload' });
     }
+    const result = await d.engine.ingest(event);
+    // La llamada aún no existe: el evento llegó antes que call.incoming. Se responde 503 para que
+    // el proveedor lo reintente (los proveedores reintentan los 5xx, no los 4xx).
+    if (result.status === 'unknown_call') {
+      req.log.warn({ provider: event.provider, eventId: event.eventId, providerCallId: event.providerCallId, type: event.type },
+        'webhook for unknown call, asking provider to retry');
+      return reply.code(503).header('retry-after', '1').send(result);
+    }
     // 200 también para duplicados: así el proveedor deja de reintentar.
-    return reply.send(await d.engine.ingest(event));
+    return reply.send(result);
   });
 
   // ------------------------------------------------------------ administración (panel)

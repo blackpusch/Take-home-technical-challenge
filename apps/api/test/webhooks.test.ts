@@ -127,4 +127,25 @@ describe('webhooks del proveedor', () => {
     expect(results).toEqual(['duplicate', 'processed']);
     expect(await callCount()).toBe(1);
   });
+
+  it('un colgado que llega antes que la llamada se reintenta (503) y se aplica cuando la llamada existe', async () => {
+    const incoming = webhookBody();
+    const hangup = { type: 'call.hangup', eventId: `evt-hangup-${incoming.providerCallId}`, providerCallId: incoming.providerCallId };
+
+    const early = await postWebhook(ctx, hangup);
+    expect(early.status).toBe(503);
+    expect(early.headers.get('retry-after')).toBe('1');
+    expect((await early.json()).status).toBe('unknown_call');
+    const recorded = await ctx.app.db.query('SELECT 1 FROM webhook_events WHERE event_id = $1', [hangup.eventId]);
+    expect(recorded.rowCount).toBe(0);
+
+    expect((await postWebhook(ctx, incoming)).status).toBe(200);
+    // El reintento del proveedor, con el mismo eventId, ya no se toma por duplicado.
+    const retry = await postWebhook(ctx, hangup);
+    expect(retry.status).toBe(200);
+    expect((await retry.json()).status).toBe('processed');
+    await ctx.app.engine.idle();
+    const { rows } = await ctx.app.db.query('SELECT status, end_reason FROM calls WHERE provider_call_id = $1', [incoming.providerCallId]);
+    expect(rows[0]).toEqual({ status: 'abandoned', end_reason: 'prospect_hangup' });
+  });
 });

@@ -92,6 +92,7 @@ El webhook responde apenas guarda la llamada, como espera cualquier proveedor. E
 | --- | --- |
 | Webhook con firma inválida | 401, no se procesa |
 | Webhook con payload inválido | 400, no se procesa |
+| Evento de una llamada que aún no existe (llegó antes que `call.incoming`) | 503 con `Retry-After: 1` y un aviso en el log; no se registra, así el reintento del proveedor se procesa cuando la llamada ya existe |
 | Webhook duplicado (mismo evento o misma llamada) | 200 con `status: duplicate`, para que el proveedor deje de reintentar |
 | Falla al procesar un webhook | Si la transacción falla, se revierte y el webhook responde 500. En el reintento, el motor procesa el evento aunque exista una marca huérfana en Redis. Si falla la escritura de la marca tras el `COMMIT`, el motor registra el error y responde 200. |
 | Deadlock o conflicto de serialización en PostgreSQL | Reintento automático, hasta 5 veces, con espera aleatoria; queda contado en las métricas |
