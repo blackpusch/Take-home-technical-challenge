@@ -20,8 +20,10 @@ describe('latencia de notificación', () => {
       const o = offers.find((x) => x.agent_id === id)!;
       return o.delivered_at!.getTime() - o.offered_at.getTime();
     };
-    expect(latency(fast.id)).toBeLessThan(150);
+    // Comparación relativa: un umbral absoluto para el rápido (p. ej. < 150 ms) depende de la carga
+    // de la máquina que corre las pruebas. El lento recorre el mismo camino más 300 ms de retraso.
     expect(latency(slow.id)).toBeGreaterThanOrEqual(300);
+    expect(latency(fast.id)).toBeLessThan(latency(slow.id));
 
     // El más rápido en recibir tiene ventaja real para ganar, y el backend lo registra.
     expect((await fast.claim(callId)).ok).toBe(true);

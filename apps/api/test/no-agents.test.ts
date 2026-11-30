@@ -81,7 +81,10 @@ describe('sin agentes elegibles', () => {
   });
 
   it('un agente marcado como disponible pero sin conexión no es elegible', async () => {
-    ctx = await startApp();
+    // Gracia holgada: la prueba reconecta dentro del período de gracia y no debe depender de que
+    // desconexión, webhook y reconexión quepan en los 200 ms por defecto de las pruebas (con la
+    // máquina cargada no caben y el agente pasa a offline). La expiración se prueba en disconnect.test.ts.
+    ctx = await startApp({ AGENT_GRACE_MS: 10_000 });
     const ana = await createAgent(ctx, 'Ana');
     ana.socket.disconnect();
     await waitUntil(async () => (await ctx!.app.db.query(

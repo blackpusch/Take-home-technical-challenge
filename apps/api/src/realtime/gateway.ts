@@ -64,6 +64,9 @@ export class Gateway {
   private unsubscribe: Array<() => void> = [];
   private subClient?: Redis;
   private pubClient?: Redis;
+  /** Trabajo asíncrono de los sockets en curso: close() lo espera antes de soltar Redis y PostgreSQL. */
+  private pending = new Set<Promise<unknown>>();
+  private closing = false;
 
   constructor(httpServer: HttpServer, private d: Deps) {
     this.io = new Server(httpServer, {
@@ -75,9 +78,16 @@ export class Gateway {
     this.subClient = d.redis.duplicate();
     this.io.adapter(createAdapter(this.pubClient, this.subClient));
     this.io.use((socket, next) => this.authenticate(socket).then(() => next(), (err) => next(err)));
-    this.io.on('connection', (socket) => void this.onConnection(socket));
+    this.io.on('connection', (socket) =>
+      this.track(this.onConnection(socket).catch((err) => this.d.log.error({ err }, 'connection handler failed'))));
     this.subscribeToBus();
     this.heartbeat = setInterval(() => void this.beat(), Math.max(1_000, Math.floor(d.config.PRESENCE_TTL_MS / 3)));
+  }
+
+  /** Registra trabajo de un socket para que el apagado lo espere. */
+  private track(work: Promise<unknown>) {
+    const p = work.finally(() => this.pending.delete(p));
+    this.pending.add(p);
   }
 
   private async authenticate(socket: Socket) {
@@ -122,7 +132,7 @@ export class Gateway {
   private registerAgentHandlers(socket: Socket, agentId: string) {
     socket.on('offer.delivered', async (payload: unknown) => {
       const parsed = callIdSchema.safeParse(payload);
-      if (parsed.success) await this.d.engine.markDelivered(parsed.data.callId, agentId).catch(() => undefined);
+      if (parsed.success) this.track(this.d.engine.markDelivered(parsed.data.callId, agentId).catch(() => undefined));
     });
     socket.on('call.claim', (payload: unknown, ack: Ack) => this.handle(payload, ack, callIdSchema, async ({ callId }) => {
       const res = await this.d.engine.claim(callId, agentId);
@@ -135,24 +145,30 @@ export class Gateway {
     socket.on('agent.status', (payload: unknown, ack: Ack) => this.handle(payload, ack, statusSchema, async ({ status }) =>
       this.d.engine.setAgentStatus(agentId, status)));
 
-    socket.on('disconnect', async () => {
-      const remaining = await this.d.presence.remove(agentId, socket.id).catch(() => 0);
-      if (remaining > 0) return;
-      await this.d.engine.agentConnectionLost(agentId).catch((err) => this.d.log.error({ err }, 'connection lost handler failed'));
-      const t = setTimeout(() => {
-        this.graceTimers.delete(agentId);
-        void this.d.engine.agentGraceExpired(agentId).catch((err) => this.d.log.error({ err }, 'grace handler failed'));
-      }, this.d.config.AGENT_GRACE_MS);
-      this.graceTimers.set(agentId, t);
-    });
+    socket.on('disconnect', () => this.track(this.onDisconnect(agentId, socket.id)));
+  }
+
+  private async onDisconnect(agentId: string, socketId: string) {
+    const remaining = await this.d.presence.remove(agentId, socketId).catch(() => 0);
+    if (remaining > 0) return;
+    await this.d.engine.agentConnectionLost(agentId).catch((err) => this.d.log.error({ err }, 'connection lost handler failed'));
+    // Durante el apagado no se programa el período de gracia: dispararía con el pool ya cerrado.
+    if (this.closing) return;
+    const t = setTimeout(() => {
+      this.graceTimers.delete(agentId);
+      void this.d.engine.agentGraceExpired(agentId).catch((err) => this.d.log.error({ err }, 'grace handler failed'));
+    }, this.d.config.AGENT_GRACE_MS);
+    this.graceTimers.set(agentId, t);
   }
 
   private async handle<S extends z.ZodTypeAny>(payload: unknown, ack: Ack, schema: S, fn: (data: z.infer<S>) => Promise<unknown>) {
     const reply = typeof ack === 'function' ? ack : () => undefined;
     const parsed = schema.safeParse(payload);
     if (!parsed.success) return reply({ ok: false, reason: 'invalid_payload' });
+    const work = fn(parsed.data);
+    this.track(work.catch(() => undefined));
     try {
-      reply(await fn(parsed.data));
+      reply(await work);
     } catch (err) {
       this.d.log.error({ err }, 'socket handler failed');
       reply({ ok: false, reason: 'internal_error' });
@@ -205,14 +221,19 @@ export class Gateway {
 
   /** Recalcula y publica métricas como máximo dos veces por segundo, aunque haya cientos de cambios. */
   private scheduleMetrics() {
-    if (this.metricsTimer) return;
-    this.metricsTimer = setTimeout(async () => {
+    if (this.metricsTimer || this.closing) return;
+    this.metricsTimer = setTimeout(() => {
       this.metricsTimer = undefined;
-      try {
-        this.io.to('monitor').emit('metrics', await this.d.queries.metrics());
-      } catch (err) {
-        this.d.log.warn({ err }, 'metrics broadcast failed');
-      }
+      // Se registra para el apagado: si close() empieza mientras se calculan las métricas,
+      // espera a que terminen y no se publica en el Redis del adaptador ya cerrado.
+      this.track((async () => {
+        try {
+          const metrics = await this.d.queries.metrics();
+          if (!this.closing) this.io.to('monitor').emit('metrics', metrics);
+        } catch (err) {
+          this.d.log.warn({ err }, 'metrics broadcast failed');
+        }
+      })());
     }, 500);
   }
 
@@ -226,11 +247,14 @@ export class Gateway {
   }
 
   async close() {
+    this.closing = true;
     for (const off of this.unsubscribe) off();
     for (const t of this.graceTimers.values()) clearTimeout(t);
     if (this.heartbeat) clearInterval(this.heartbeat);
     if (this.metricsTimer) clearTimeout(this.metricsTimer);
     await new Promise<void>((resolve) => this.io.close(() => resolve()));
+    // io.close() desconecta los sockets pero no espera a sus manejadores: se esperan aquí.
+    while (this.pending.size) await Promise.allSettled([...this.pending]);
     this.pubClient?.disconnect();
     this.subClient?.disconnect();
   }

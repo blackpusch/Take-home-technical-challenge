@@ -75,12 +75,11 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   const gateway = new Gateway(http.server, { config, db, bus, engine, agents, queries, presence, redis, log: http.log });
 
   let sweeper: NodeJS.Timeout | undefined;
+  let sweeping: Promise<unknown> | undefined; // pasada en curso: close() la espera
   if (!opts.disableSweeper && config.SWEEP_INTERVAL_MS > 0) {
-    let running = false;
     sweeper = setInterval(() => {
-      if (running) return;
-      running = true;
-      engine.sweep().catch((err) => http.log.error({ err }, 'sweep failed')).finally(() => (running = false));
+      if (sweeping) return;
+      sweeping = engine.sweep().catch((err) => http.log.error({ err }, 'sweep failed')).finally(() => (sweeping = undefined));
     }, config.SWEEP_INTERVAL_MS);
   }
 
@@ -88,9 +87,12 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     http, db, engine, agents, queries, bus, gateway, provider,
     close: async () => {
       if (sweeper) clearInterval(sweeper);
+      await sweeping;
       provider.stop();
-      await engine.idle(); // termina los despachos en curso antes de cerrar el pool
+      // Primero el gateway: espera a los manejadores de los sockets que se cierran,
+      // que pueden lanzar despachos. Después, el trabajo en segundo plano del motor.
       await gateway.close();
+      await engine.idle(); // termina los despachos en curso antes de cerrar el pool
       await http.close();
       await db.end();
       redis.disconnect();
