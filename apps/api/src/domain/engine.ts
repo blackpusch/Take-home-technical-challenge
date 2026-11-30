@@ -599,6 +599,10 @@ export class Engine {
 
   async setAgentStatus(agentId: string, status: AgentStatus): Promise<{ ok: true; agent: AgentRow } | { ok: false; reason: string }> {
     return this.run(async (c) => {
+      // Primero se bloquea al agente: si hay un reclamo suyo a medio confirmar, se espera a que
+      // termine y la comprobación de abajo ya ve su llamada. Sin el bloqueo, el agente podía quedar
+      // offline (o disponible) con una llamada asignada.
+      if (!(await this.lockAgent(c, agentId))) return { ok: false as const, reason: 'agent_not_found' };
       const active = await c.tx.query(
         "SELECT 1 FROM calls WHERE winner_agent_id = $1 AND status IN ('assigned', 'connected')", [agentId]);
       if (active.rowCount) return { ok: false as const, reason: 'agent_on_call' };
@@ -606,14 +610,21 @@ export class Engine {
         `UPDATE agents SET status = $2, status_changed_at = clock_timestamp() WHERE id = $1 RETURNING ${AGENT_COLUMNS}`,
         [agentId, status],
       );
-      const agent = rows[0];
-      if (!agent) return { ok: false as const, reason: 'agent_not_found' };
+      const agent = rows[0]!;
       await this.logEvent(c, null, agentId, 'agent.status', { status });
       c.notify('agent.updated', { agent });
       if (status === 'available') c.spawn(() => this.drainForAgent(agentId), `drain:${agentId}`);
       else await this.dropPendingOffers(c, agentId, 'cancelled');
       return { ok: true as const, agent };
     });
+  }
+
+  /** Bloquea la fila del agente hasta el fin de la transacción. Devuelve false si no existe. */
+  private async lockAgent(c: TxContext, agentId: string): Promise<boolean> {
+    // NO KEY UPDATE basta para serializar contra el UPDATE de claim y no choca con el KEY SHARE
+    // que toma la llave foránea calls.winner_agent_id.
+    const { rowCount } = await c.tx.query('SELECT 1 FROM agents WHERE id = $1 FOR NO KEY UPDATE', [agentId]);
+    return !!rowCount;
   }
 
   private async dropPendingOffers(c: TxContext, agentId: string, status: 'cancelled' | 'lost') {
@@ -640,6 +651,8 @@ export class Engine {
   async agentGraceExpired(agentId: string): Promise<void> {
     if (await this.d.presence.count(agentId)) return;
     await this.run(async (c) => {
+      // Igual que en setAgentStatus: el bloqueo previo hace que el NOT EXISTS vea un reclamo recién confirmado.
+      if (!(await this.lockAgent(c, agentId))) return;
       const { rows } = await c.tx.query<AgentRow>(
         `UPDATE agents SET status = 'offline', status_changed_at = clock_timestamp()
           WHERE id = $1 AND status <> 'offline'

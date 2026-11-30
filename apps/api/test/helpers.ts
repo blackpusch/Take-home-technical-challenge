@@ -185,3 +185,15 @@ export const callStatus = async (ctx: TestContext, callId: string) => (await get
 export function waitForOffer(agent: TestAgent, callId: string, timeoutMs = 5_000) {
   return waitUntil(() => agent.offers.has(callId), timeoutMs, `offer ${callId} for agent ${agent.id}`);
 }
+
+/**
+ * Espera a que alguna consulta de la base de prueba quede bloqueada esperando un lock.
+ * Reemplaza los sleep fijos en las pruebas de carreras: funciona igual en una máquina lenta.
+ */
+export async function waitForLockWait(ctx: TestContext, timeoutMs = 5_000) {
+  await waitUntil(async () => {
+    const { rowCount } = await ctx.app.db.query(
+      `SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`);
+    return rowCount;
+  }, timeoutMs, 'a query blocked on a lock');
+}
