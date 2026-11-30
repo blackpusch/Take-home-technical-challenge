@@ -6,7 +6,7 @@ import type { AgentService } from '../domain/agents.js';
 import type { Engine } from '../domain/engine.js';
 import type { Queries } from '../domain/queries.js';
 import { AGENT_STATUSES, type AgentRow, type ProviderEvent } from '../domain/types.js';
-import { safeEqual } from '../realtime/gateway.js';
+import { safeEqual } from '../security.js';
 import type { TelephonyProvider } from '../telephony/provider.js';
 
 interface Deps {

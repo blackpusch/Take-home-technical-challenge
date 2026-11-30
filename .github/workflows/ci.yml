@@ -34,7 +34,7 @@ jobs:
       - name: Build y tipos (API y panel)
         run: npm run build
 
-      - name: Pruebas (34, contra PostgreSQL y Redis reales)
+      - name: Pruebas (contra PostgreSQL y Redis reales)
         run: npm test
 
       - name: Registros de los servicios si algo falla

@@ -3,13 +3,12 @@ import type { Config } from '../config.js';
 import { withTx, type Db, type Tx } from '../db/pool.js';
 import type { Presence, WebhookDedup } from '../infra/redis.js';
 import type { TelephonyProvider } from '../telephony/provider.js';
+import { AGENT_COLUMNS } from './agents.js';
 import type { Bus, BusEvents } from './bus.js';
 import type { AgentRow, AgentStatus, CallRow, ClaimFailure, ProviderEvent } from './types.js';
 
 /** Tiempo máximo de una llamada al proveedor que nadie espera (por ejemplo, colgar al prospecto). */
 const PROVIDER_CALL_TIMEOUT_MS = 5_000;
-
-const AGENT_COLUMNS = 'id, name, status, campaigns, products, created_at, status_changed_at';
 
 /** Contexto de una transacción: notificaciones y tareas que se ejecutan solo si la transacción confirma. */
 class TxContext {
@@ -542,7 +541,6 @@ export class Engine {
         });
         await this.logEvent(c, callId, agentId, 'call.assigned', { cancelledOffers: losers.length });
 
-        c.notify('claim.result', { callId, agentId, ok: true });
         c.notify('call.updated', { call });
         c.notify('agent.updated', { agent: agentRes.rows[0] });
         const agent = agentRes.rows[0];
@@ -573,7 +571,6 @@ export class Engine {
       } else throw err;
       await this.run(async (c) => {
         await this.logEvent(c, callId, agentId, 'claim.lost', { reason });
-        c.notify('claim.result', { callId, agentId, ok: false, reason });
       }).catch((e) => this.d.log.warn({ err: e }, 'could not log claim.lost'));
       return { ok: false, reason };
     }

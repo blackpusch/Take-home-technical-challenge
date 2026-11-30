@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import type { AgentRow, CallRow, ClaimFailure } from './types.js';
+import type { AgentRow, CallRow } from './types.js';
 
 /**
  * Notificaciones que el motor publica después de confirmar cada transacción.
@@ -10,7 +10,6 @@ export interface BusEvents {
   'call.updated': { call: CallRow };
   'offer.created': { call: CallRow; agentIds: string[] };
   'offer.withdrawn': { callId: string; agentIds: string[]; reason: 'taken' | 'cancelled' | 'expired' | 'agent_busy' };
-  'claim.result': { callId: string; agentId: string; ok: boolean; reason?: ClaimFailure };
   'agent.updated': { agent: AgentRow };
   'agent.token_rotated': { agentId: string };
   'event.logged': { callId: string | null; agentId: string | null; type: string; payload: Record<string, unknown>; at: string };

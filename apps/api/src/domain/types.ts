@@ -4,12 +4,8 @@ export const CALL_STATUSES = [
 ] as const;
 export type CallStatus = (typeof CALL_STATUSES)[number];
 
-export const TERMINAL_STATUSES: readonly CallStatus[] = ['completed', 'no_answer', 'no_agents', 'abandoned', 'failed'];
-
 export const AGENT_STATUSES = ['available', 'busy', 'offline'] as const;
 export type AgentStatus = (typeof AGENT_STATUSES)[number];
-
-export type OfferStatus = 'offered' | 'accepted' | 'rejected' | 'cancelled' | 'expired' | 'lost';
 
 export type ClaimFailure = 'already_taken' | 'call_not_ringing' | 'not_offered' | 'agent_not_available' | 'call_not_found';
 

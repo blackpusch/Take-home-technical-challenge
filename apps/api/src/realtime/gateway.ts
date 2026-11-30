@@ -1,5 +1,4 @@
 import type { Server as HttpServer } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
 import { Server, type Socket } from 'socket.io';
 import { createAdapter } from '@socket.io/redis-adapter';
 import type { Redis } from 'ioredis';
@@ -13,6 +12,7 @@ import type { Engine } from '../domain/engine.js';
 import type { Queries } from '../domain/queries.js';
 import type { Presence } from '../infra/redis.js';
 import { AGENT_STATUSES, type CallRow } from '../domain/types.js';
+import { safeEqual } from '../security.js';
 
 const callIdSchema = z.object({ callId: z.string().uuid() });
 const statusSchema = z.object({ status: z.enum(AGENT_STATUSES) });
@@ -30,12 +30,6 @@ interface Deps {
 }
 
 type Ack = (res: unknown) => void;
-
-export function safeEqual(a: string, b: string): boolean {
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
-}
 
 /** Vista pública de la llamada que recibe un agente. No expone datos internos. */
 function offerView(call: CallRow) {

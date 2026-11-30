@@ -77,7 +77,7 @@ npm test                          # local: requiere PostgreSQL y Redis (paso 1 d
 docker compose run --rm test      # o con Docker, sin instalar nada
 ```
 
-Son 34 pruebas que corren contra PostgreSQL y Redis **reales**, porque lo que hay que demostrar es el comportamiento concurrente de la base de datos. La suite completa tarda entre 15 y 45 segundos según la máquina y pasó 40 de 40 corridas seguidas sin fallos. Ninguna prueba depende de umbrales de tiempo absolutos: con la máquina cargada siguen dando el mismo resultado.
+Las pruebas corren contra PostgreSQL y Redis **reales**, porque lo que hay que demostrar es el comportamiento concurrente de la base de datos. La suite completa tarda entre 15 y 45 segundos según la máquina. Ninguna prueba depende de umbrales de tiempo absolutos: con la máquina cargada siguen dando el mismo resultado.
 
 | Escenario del enunciado | Archivo | Qué demuestra |
 | --- | --- | --- |
@@ -123,7 +123,7 @@ apps/api/
   src/telephony/               interfaz del proveedor y proveedor simulado
   src/infra/redis.ts           presencia y deduplicación
   migrations/001_init.sql      esquema, índices únicos de seguridad
-  test/                        34 pruebas de los 6 escenarios
+  test/                        pruebas de los 6 escenarios y de las carreras corregidas
   scripts/load-test.ts         simulación de 500 llamadas
 apps/web/src/                  panel de monitoreo, consolas de agentes, simulador
 docs/                          diseño, arquitectura, métricas, carga

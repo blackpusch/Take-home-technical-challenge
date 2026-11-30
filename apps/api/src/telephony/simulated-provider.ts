@@ -1,6 +1,7 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import type { CallRow, ProviderEvent } from '../domain/types.js';
+import { safeEqual } from '../security.js';
 import type { TelephonyProvider } from './provider.js';
 
 export const SIGNATURE_HEADER = 'x-ecomfy-signature';
@@ -53,10 +54,7 @@ export class SimulatedProvider implements TelephonyProvider {
   verifySignature(rawBody: string, headers: Record<string, string | string[] | undefined>): boolean {
     const received = headers[SIGNATURE_HEADER];
     if (typeof received !== 'string') return false;
-    const expected = signPayload(this.opts.secret, rawBody);
-    const a = Buffer.from(received);
-    const b = Buffer.from(expected);
-    return a.length === b.length && timingSafeEqual(a, b);
+    return safeEqual(received, signPayload(this.opts.secret, rawBody));
   }
 
   parseWebhook(body: unknown): ProviderEvent {
