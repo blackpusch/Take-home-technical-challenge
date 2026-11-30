@@ -157,7 +157,7 @@ Todas están en [.env.example](.env.example) con su explicación. Las que import
 | `RING_TIMEOUT_MS` | 20000 | Cuánto suena una llamada antes de darse por no contestada |
 | `QUEUE_TIMEOUT_MS` | 60000 | Espera máxima en cola sin agentes |
 | `AGENT_GRACE_MS` | 15000 | Tiempo para reconectarse antes de pasar a desconectado |
-| `DISPATCH_CONCURRENCY` | 8 | Despachos simultáneos en segundo plano (menor que `DATABASE_POOL_SIZE`) |
+| `DISPATCH_CONCURRENCY` | 8 | Tareas de distribución simultáneas en segundo plano: despachos de llamadas nuevas y redistribución tras reclamos, rechazos, colgados y cambios de estado (menor que `DATABASE_POOL_SIZE`) |
 
 ## Seguridad
 

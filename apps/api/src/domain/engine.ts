@@ -12,16 +12,30 @@ const AGENT_COLUMNS = 'id, name, status, campaigns, products, created_at, status
 class TxContext {
   notifications: Array<{ name: keyof BusEvents; payload: unknown }> = [];
   followUps: Array<() => Promise<unknown>> = [];
+  spawned: Array<{ work: () => Promise<unknown>; label: string; priority: Priority }> = [];
   constructor(public tx: Tx) {}
 
   notify<K extends keyof BusEvents>(name: K, payload: BusEvents[K]) {
     this.notifications.push({ name, payload });
   }
 
+  /** Tarea que el llamador espera tras el COMMIT (por ejemplo, pedir el puente al proveedor). */
   then(fn: () => Promise<unknown>) {
     this.followUps.push(fn);
   }
+
+  /**
+   * Tarea de distribución (despachar o drenar) que corre en segundo plano tras el COMMIT.
+   * El llamador no la espera: el reclamo, el rechazo o el webhook responden sin depender de ella.
+   * Por defecto es urgente: redistribuye agentes o llamadas que ya estaban en juego y pasa
+   * delante de los despachos de llamadas nuevas ('normal'), para respetar el orden de llegada.
+   */
+  spawn(work: () => Promise<unknown>, label: string, priority: Priority = 'urgent') {
+    this.spawned.push({ work, label, priority });
+  }
 }
+
+type Priority = 'urgent' | 'normal';
 
 class ClaimRejected extends Error {
   constructor(public reason: ClaimFailure) {
@@ -59,24 +73,31 @@ export class Engine {
   txRetries = 0;
   private inflight = new Set<Promise<unknown>>();
   private running = 0;
-  private waitingSlots: Array<() => void> = [];
+  private waiting: Record<Priority, Array<() => void>> = { urgent: [], normal: [] };
 
   /**
    * Ejecuta trabajo en segundo plano con concurrencia limitada (DISPATCH_CONCURRENCY).
-   * Así los despachos no acaparan el pool de conexiones y la recepción de webhooks y los
+   * Así la distribución no acapara el pool de conexiones y la recepción de webhooks y los
    * reclamos de los agentes siempre tienen conexiones libres. Se registra para el apagado ordenado.
+   *
+   * Hay dos colas: las tareas urgentes (redistribución) se atienden antes que las normales
+   * (despacho de llamadas nuevas). Un agente que se libera durante una ráfaga recibe la llamada
+   * más antigua de la cola, no la que acaba de entrar.
    */
-  private background(work: () => Promise<unknown>, callId: string) {
+  private background(work: () => Promise<unknown>, label: string, priority: Priority = 'urgent') {
     const task = (async () => {
-      if (this.running >= this.d.config.DISPATCH_CONCURRENCY) await new Promise<void>((r) => this.waitingSlots.push(r));
-      this.running++;
+      // Al terminar, una tarea entrega su turno directamente a la siguiente sin liberarlo:
+      // así nadie se cuela entre medias y nunca corren más de DISPATCH_CONCURRENCY a la vez.
+      if (this.running < this.d.config.DISPATCH_CONCURRENCY) this.running++;
+      else await new Promise<void>((r) => this.waiting[priority].push(r));
       try {
         await work();
       } catch (err) {
-        this.d.log.error({ err, callId }, 'background work failed');
+        this.d.log.error({ err, label }, 'background work failed');
       } finally {
-        this.running--;
-        this.waitingSlots.shift()?.();
+        const next = this.waiting.urgent.shift() ?? this.waiting.normal.shift();
+        if (next) next();
+        else this.running--;
       }
     })();
     const p = task.finally(() => this.inflight.delete(p));
@@ -114,6 +135,9 @@ export class Engine {
       }
     }
     for (const n of ctx.notifications) this.d.bus.emit(n.name, n.payload as never);
+    // La distribución se encola antes de esperar las tareas del llamador: si el puente con el
+    // proveedor tarda o se cuelga, los agentes que perdieron igual reciben la siguiente llamada.
+    for (const { work, label, priority } of ctx.spawned) this.background(work, label, priority);
     for (const f of ctx.followUps) {
       await f().catch((err) => this.d.log.error({ err }, 'follow-up failed'));
     }
@@ -138,7 +162,7 @@ export class Engine {
     );
     if (rows[0]) {
       c.notify('agent.updated', { agent: rows[0] });
-      c.then(() => this.drainForAgent(agentId));
+      c.spawn(() => this.drainForAgent(agentId), `drain:${agentId}`);
     }
   }
 
@@ -204,9 +228,7 @@ export class Engine {
     c.notify('call.updated', { call });
     // El webhook responde apenas la llamada queda guardada; el despacho corre aparte.
     // Si el proceso muere antes de despachar, sweep() recupera las llamadas que quedaron en 'received'.
-    c.then(async () => {
-      this.background(() => this.dispatch(call.id), call.id);
-    });
+    c.spawn(() => this.dispatch(call.id), `dispatch:${call.id}`, 'normal');
     return { status: 'processed', callId: call.id };
   }
 
@@ -393,7 +415,7 @@ export class Engine {
     if (!rows.length) return;
     const agentIds = rows.map((r) => r.agent_id);
     c.notify('offer.withdrawn', { callId, agentIds, reason: status });
-    for (const id of agentIds) c.then(() => this.drainForAgent(id));
+    for (const id of agentIds) c.spawn(() => this.drainForAgent(id), `drain:${id}`);
   }
 
   /** Un agente quedó libre: le ofrece la llamada en cola más antigua de su perfil. */
@@ -477,11 +499,11 @@ export class Engine {
         if (losers.length) {
           c.notify('offer.withdrawn', { callId, agentIds: losers, reason: 'taken' });
           // Los que perdieron quedan libres: reciben la siguiente llamada en cola.
-          for (const id of losers) c.then(() => this.drainForAgent(id));
+          for (const id of losers) c.spawn(() => this.drainForAgent(id), `drain:${id}`);
         }
         for (const { call_id } of others.rows) {
           c.notify('offer.withdrawn', { callId: call_id, agentIds: [agentId], reason: 'agent_busy' });
-          c.then(() => this.dispatch(call_id));
+          c.spawn(() => this.dispatch(call_id), `dispatch:${call_id}`);
         }
         return { ok: true as const, call };
       });
@@ -527,8 +549,8 @@ export class Engine {
       if (!rowCount) return false;
       await this.logEvent(c, callId, agentId, 'offer.rejected');
       c.notify('offer.withdrawn', { callId, agentIds: [agentId], reason: 'cancelled' });
-      c.then(() => this.dispatch(callId));
-      c.then(() => this.drainForAgent(agentId));
+      c.spawn(() => this.dispatch(callId), `dispatch:${callId}`);
+      c.spawn(() => this.drainForAgent(agentId), `drain:${agentId}`);
       return true;
     });
   }
@@ -582,7 +604,7 @@ export class Engine {
       if (!agent) return { ok: false as const, reason: 'agent_not_found' };
       await this.logEvent(c, null, agentId, 'agent.status', { status });
       c.notify('agent.updated', { agent });
-      if (status === 'available') c.then(() => this.drainForAgent(agentId));
+      if (status === 'available') c.spawn(() => this.drainForAgent(agentId), `drain:${agentId}`);
       else await this.dropPendingOffers(c, agentId, 'cancelled');
       return { ok: true as const, agent };
     });
@@ -596,7 +618,7 @@ export class Engine {
     for (const { call_id } of rows) {
       await this.logEvent(c, call_id, agentId, status === 'lost' ? 'offer.lost' : 'offer.cancelled');
       c.notify('offer.withdrawn', { callId: call_id, agentIds: [agentId], reason: 'cancelled' });
-      c.then(() => this.dispatch(call_id));
+      c.spawn(() => this.dispatch(call_id), `dispatch:${call_id}`);
     }
   }
 

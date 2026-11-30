@@ -84,7 +84,7 @@ No hay `SELECT` y luego `UPDATE`: cada cambio de estado incluye en el `WHERE` lo
 
 ### Despacho asíncrono con recuperación
 
-El webhook responde apenas guarda la llamada, como espera cualquier proveedor. El despacho corre en segundo plano con concurrencia limitada (`DISPATCH_CONCURRENCY`) para no acaparar el pool de conexiones. Si el proceso muere entre guardar y despachar, el barrido encuentra la llamada en `received` y la despacha (patrón outbox, sin tabla extra).
+El webhook responde apenas guarda la llamada, como espera cualquier proveedor. El despacho corre en segundo plano con concurrencia limitada (`DISPATCH_CONCURRENCY`) para no acaparar el pool de conexiones. Lo mismo ocurre con la redistribución que sigue a un reclamo, un rechazo, un colgado o un cambio de estado: la respuesta al agente o al proveedor no la espera. La redistribución tiene prioridad sobre el despacho de llamadas nuevas, así un agente que se libera en plena ráfaga recibe la llamada más antigua de la cola. Si el proceso muere entre guardar y despachar, el barrido encuentra la llamada en `received` y la despacha (patrón outbox, sin tabla extra).
 
 ## Manejo de errores y desconexiones
 
