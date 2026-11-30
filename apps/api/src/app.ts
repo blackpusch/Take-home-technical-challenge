@@ -62,7 +62,9 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
 
   await http.register(helmet);
   await http.register(cors, { origin: config.CORS_ORIGIN.split(','), credentials: false });
-  await http.register(rateLimit, { max: 6000, timeWindow: '1 minute' });
+  // Los webhooks quedan fuera del límite: todos llegan desde las IP del proveedor, y una ráfaga
+  // legítima recibiría 429. Ya están protegidos por la firma HMAC.
+  await http.register(rateLimit, { max: 6000, timeWindow: '1 minute', allowList: (req) => req.url.startsWith('/webhooks/') });
   await registerRoutes(http, {
     config, engine, agents, queries,
     providers: { [provider.name]: provider },

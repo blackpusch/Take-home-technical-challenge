@@ -120,6 +120,7 @@ export class Queries {
          count(*) FILTER (WHERE status IN ('no_answer', 'no_agents'))::int AS unanswered,
          count(*) FILTER (WHERE status = 'no_agents')::int AS no_agents,
          count(*) FILTER (WHERE status = 'abandoned')::int AS abandoned,
+         count(*) FILTER (WHERE status = 'abandoned' AND assigned_at IS NULL)::int AS abandoned_unassigned,
          count(*) FILTER (WHERE status = 'failed')::int AS failed,
          avg(EXTRACT(EPOCH FROM (assigned_at - received_at)) * 1000) AS avg_assign_ms,
          percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (assigned_at - received_at)) * 1000) AS p95_assign_ms,
@@ -147,7 +148,9 @@ export class Queries {
     const online = new Set(await this.presence.filterOnline(agents.rows.map((a) => a.id)));
     const c = calls.rows[0];
     const o = offers.rows[0];
-    const answeredBase = c.assigned + c.unanswered + c.abandoned;
+    // Una llamada que se asignó y luego el prospecto colgó ya cuenta en `assigned`: en la base
+    // solo entran las abandonadas antes de asignarse, para no contarla dos veces.
+    const answeredBase = c.assigned + c.unanswered + c.abandoned_unassigned;
     return {
       windowMinutes,
       calls: {
@@ -180,7 +183,7 @@ export class Queries {
       },
       health: {
         answerRate: answeredBase ? c.assigned / answeredBase : null,
-        abandonRate: answeredBase ? c.abandoned / answeredBase : null,
+        abandonRate: answeredBase ? c.abandoned_unassigned / answeredBase : null,
         lostRaces: conflicts.rows[0].lost_races,
         undeliveredOffers: o.undelivered,
         txRetries: this.engineStats().txRetries,

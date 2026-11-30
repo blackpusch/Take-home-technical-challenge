@@ -12,6 +12,7 @@ export interface BusEvents {
   'offer.withdrawn': { callId: string; agentIds: string[]; reason: 'taken' | 'cancelled' | 'expired' | 'agent_busy' };
   'claim.result': { callId: string; agentId: string; ok: boolean; reason?: ClaimFailure };
   'agent.updated': { agent: AgentRow };
+  'agent.token_rotated': { agentId: string };
   'event.logged': { callId: string | null; agentId: string | null; type: string; payload: Record<string, unknown>; at: string };
 }
 

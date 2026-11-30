@@ -171,7 +171,8 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
     admin.get('/api/events', async () => d.queries.recentEvents(200));
 
     admin.get('/api/metrics', async (req) => {
-      const minutes = Math.min(1440, Math.max(1, Number((req.query as { window?: string }).window ?? 60)));
+      // Un valor no numérico (?window=abc) cae en 60 en vez de llegar como NaN a la consulta.
+      const minutes = Math.min(1440, Math.max(1, Math.floor(Number((req.query as { window?: string }).window ?? 60)) || 60));
       return d.queries.metrics(minutes);
     });
 

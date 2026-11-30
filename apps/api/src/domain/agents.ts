@@ -41,7 +41,10 @@ export class AgentService {
   async rotateToken(id: string): Promise<string | null> {
     const token = newToken();
     const { rowCount } = await this.db.query('UPDATE agents SET token_hash = $2 WHERE id = $1', [id, hashToken(token)]);
-    return rowCount ? token : null;
+    if (!rowCount) return null;
+    // Los sockets abiertos con el token anterior se cierran: el token nuevo es el único válido.
+    this.bus.emit('agent.token_rotated', { agentId: id });
+    return token;
   }
 
   async findByToken(token: string): Promise<AgentRow | null> {

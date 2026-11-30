@@ -57,7 +57,7 @@ function Indicators({ m, integrity }: { m: Metrics | null; integrity: Integrity 
     { label: 'Conexión del proveedor', value: fmtMs(t?.avgProviderConnectMs), title: 'Desde la asignación hasta que el proveedor conecta la voz (simulado)' },
     { label: 'Entrega de la oferta (p95)', value: fmtMs(t?.p95DeliveryMs), title: 'Cuánto tarda la notificación en llegar al navegador del agente' },
     { label: 'Espera más larga en cola', value: fmtMs(t?.oldestQueuedMs), title: 'La llamada que lleva más tiempo esperando agente', warn: (t?.oldestQueuedMs ?? 0) > 30_000 },
-    { label: 'Tasa de respuesta', value: fmtPct(m?.health.answerRate), title: 'Asignadas sobre asignadas + sin respuesta + abandonadas' },
+    { label: 'Tasa de respuesta', value: fmtPct(m?.health.answerRate), title: 'Asignadas sobre asignadas + sin respuesta + abandonadas antes de asignarse' },
     { label: 'Carreras perdidas', value: m ? `${m.health.lostRaces}` : '—', title: 'Reclamos rechazados porque otro agente ganó primero' },
   ];
   return (

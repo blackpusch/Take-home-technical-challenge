@@ -213,6 +213,10 @@ export class Gateway {
         this.io.to(`agent:${agent.id}`).emit('agent.updated', agent);
         this.scheduleMetrics();
       }),
+      bus.on('agent.token_rotated', ({ agentId }) => {
+        // Con el adaptador de Redis también cierra los sockets conectados a otras instancias.
+        this.io.in(`agent:${agentId}`).disconnectSockets(true);
+      }),
       bus.on('event.logged', (event) => {
         this.io.to('monitor').emit('event', event);
       }),
