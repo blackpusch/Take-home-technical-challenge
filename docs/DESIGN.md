@@ -73,7 +73,7 @@ El enunciado pide que la llamada suene a la vez en todos los agentes elegibles. 
 2. **Fan-out adaptativo.** Cada llamada suena en `max(1, ⌊agentes libres / llamadas esperando⌋)` agentes, empezando por los que llevan más tiempo disponibles. Con 10 agentes libres y 1 llamada, suena en los 10. Con 10 agentes y 5 llamadas, cada una suena en 2. Así no quedan 19 agentes mirando una sola llamada mientras otras esperan.
 3. **Orden de llegada.** Una llamada nueva no adelanta a las que ya están en cola con la misma campaña y producto. Cuando un agente queda libre, recibe la más antigua.
 
-Dos despachos simultáneos nunca eligen al mismo agente libre: la consulta de candidatos usa `FOR NO KEY UPDATE SKIP LOCKED`, así que un despacho salta a los agentes que otro está tomando, en vez de esperarlo.
+Dos despachos simultáneos casi nunca eligen al mismo agente libre: la consulta de candidatos usa `FOR NO KEY UPDATE SKIP LOCKED`, así que un despacho salta a los agentes que otro está tomando, en vez de esperarlo. Queda una ventana mínima: si un despacho confirma justo antes de que el otro lea la fila, el segundo no ve la oferta nueva. Ahí actúa el índice `one_pending_offer_per_agent` (ver abajo): el segundo despacho choca con él y se reintenta.
 
 Mientras el prospecto siga en línea, la llamada no se descarta. Si nadie tiene la oferta pendiente (todos rechazaron o se desconectaron), vuelve a la cola. A quien la rechazó no se le vuelve a ofrecer; a quien la perdió por estar ocupado, por desconectarse o porque expiró, sí. Solo se cierra por tiempo: `no_answer` si sonó RING_TIMEOUT_MS sin que nadie la tomara, `no_agents` si esperó en cola QUEUE_TIMEOUT_MS desde que entró por primera vez. Cuando el sistema cierra una llamada por su cuenta (`no_answer`, `no_agents`, o `failed` porque el puente falló o venció BRIDGE_TIMEOUT_MS), le pide al proveedor que cuelgue al prospecto, para que no se quede en la línea sin nadie.
 
@@ -98,10 +98,11 @@ Si el paso 1 o el 2 no afecta filas, la transacción se revierte y el agente rec
 
 Por qué funciona con tres agentes al mismo tiempo: en `READ COMMITTED`, el primer `UPDATE` bloquea la fila de la llamada. Los otros dos esperan ese bloqueo y, cuando la primera transacción confirma, PostgreSQL vuelve a evaluar su `WHERE status = 'ringing'` sobre la fila nueva. Ya no se cumple, así que no actualizan nada.
 
-Además hay dos índices únicos parciales como red de seguridad, por si un error futuro en el código saltara la lógica anterior:
+Además hay tres índices únicos parciales. Los dos primeros son una red de seguridad por si un error futuro en el código saltara la lógica anterior; el tercero también actúa en operación normal, en la ventana descrita en "Distribución":
 
 - `one_winner_per_call`: como máximo una oferta `accepted` por llamada.
 - `one_active_call_per_agent`: un agente no puede tener dos llamadas en `assigned` o `connected`.
+- `one_pending_offer_per_agent`: un agente tiene como máximo una oferta `offered` a la vez. Si dos despachos simultáneos le ofrecen una llamada al mismo agente, el segundo choca con el índice y se reintenta; en el reintento ese agente ya no figura como libre.
 
 El orden de bloqueo es siempre llamada primero y agente después, así que dos reclamos que se cruzan no pueden formar un ciclo de espera (deadlock).
 

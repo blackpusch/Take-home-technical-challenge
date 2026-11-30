@@ -43,7 +43,7 @@ describe('estado del agente frente a un reclamo simultáneo', () => {
       try {
         change = ctx.app.engine.setAgentStatus(ana.id, target);
         // Confirmamos el reclamo solo cuando el cambio de estado ya está esperando el lock del agente.
-        await waitForLockWait(ctx);
+        await waitForLockWait(ctx, 'agents');
       } finally {
         await claim.commit();
       }
@@ -70,7 +70,7 @@ describe('estado del agente frente a un reclamo simultáneo', () => {
     let grace: Promise<void> | undefined;
     try {
       grace = ctx.app.engine.agentGraceExpired(ana.id);
-      await waitForLockWait(ctx);
+      await waitForLockWait(ctx, 'agents');
     } finally {
       await claim.commit();
     }

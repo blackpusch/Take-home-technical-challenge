@@ -4,7 +4,7 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  createAgent, getAgentStatus, getCall, getOffers, incomingCall, startApp, stopApp, waitForOffer, waitUntil,
+  callStatus, createAgent, getAgentStatus, getCall, getOffers, incomingCall, startApp, stopApp, waitForLockWait, waitForOffer, waitUntil,
   type TestAgent, type TestContext,
 } from './helpers.js';
 
@@ -93,25 +93,46 @@ describe('asignación única con reclamos simultáneos', () => {
     await waitForOffer(uno, c2.callId);
   });
 
-  it('aunque un agente tuviera dos ofertas (carrera entre instancias), solo puede ganar una llamada', async () => {
+  it('la base de datos impide que un agente tenga dos ofertas pendientes (one_pending_offer_per_agent)', async () => {
     const solo = await createAgent(ctx, 'Solo', { campaigns: ['auto'], products: ['seguro-auto'] });
     const c1 = await incomingCall(ctx, { campaign: 'auto', product: 'seguro-auto' });
     const c2 = await incomingCall(ctx, { campaign: 'auto', product: 'seguro-auto' });
     await waitForOffer(solo, c1.callId);
-    // Forzamos el caso límite: una segunda oferta simultánea para el mismo agente.
-    await ctx.app.db.query(
-      `UPDATE calls SET status = 'ringing', ringing_at = clock_timestamp(), ring_deadline = clock_timestamp() + interval '20 seconds'
-        WHERE id = $1`, [c2.callId]);
-    await ctx.app.db.query('INSERT INTO call_offers (call_id, agent_id) VALUES ($1, $2)', [c2.callId, solo.id]);
+    await expect(ctx.app.db.query('INSERT INTO call_offers (call_id, agent_id) VALUES ($1, $2)', [c2.callId, solo.id]))
+      .rejects.toMatchObject({ code: '23505', constraint: 'one_pending_offer_per_agent' });
+  });
 
-    const [r1, r2] = await Promise.all([solo.claim(c1.callId), solo.claim(c2.callId)]);
-    expect([r1.ok, r2.ok].filter(Boolean)).toHaveLength(1);
-    const lost = r1.ok ? r2 : r1;
-    expect(['agent_not_available', 'not_offered', 'call_not_ringing']).toContain(lost.reason);
-
+  it('un despacho que choca con la oferta simultánea de otro despacho se reintenta y deja la llamada en cola', async () => {
+    const solo = await createAgent(ctx, 'Único', { campaigns: ['viaje'], products: ['seguro-viaje'] });
+    const blocker = await incomingCall(ctx, { campaign: 'viaje', product: 'seguro-viaje' });
+    await waitForOffer(solo, blocker.callId);
+    // Liberamos al agente sin pasar por el motor, para que el próximo despacho lo vea libre.
+    await ctx.app.db.query(`UPDATE call_offers SET status = 'lost' WHERE call_id = $1`, [blocker.callId]);
     const { rows } = await ctx.app.db.query(
-      "SELECT count(*)::int AS n FROM calls WHERE winner_agent_id = $1 AND status IN ('assigned','connected')", [solo.id]);
-    expect(rows[0].n).toBe(1);
+      `INSERT INTO calls (provider, provider_call_id, from_number, campaign, product, status)
+       VALUES ('simulator', $1, '+13055550199', 'viaje', 'seguro-viaje', 'received') RETURNING id`, [`SIM-race-${Date.now()}`]);
+    const callId = rows[0].id as string;
+
+    // "Otro despacho" le ofrece al agente una llamada y aún no confirma.
+    const other = await ctx.app.db.connect();
+    await other.query('BEGIN');
+    await other.query(`UPDATE call_offers SET status = 'offered' WHERE call_id = $1 AND agent_id = $2`, [blocker.callId, solo.id]);
+
+    const retriesBefore = ctx.app.engine.txRetries;
+    let dispatch: Promise<void> | undefined;
+    try {
+      dispatch = ctx.app.engine.dispatch(callId);
+      await waitForLockWait(ctx, 'INSERT INTO call_offers'); // el despacho queda esperando en el índice único
+    } finally {
+      await other.query('COMMIT');
+      other.release();
+    }
+
+    await dispatch; // no lanza: el conflicto se reintenta
+    expect(ctx.app.engine.txRetries).toBeGreaterThan(retriesBefore);
+    expect(await callStatus(ctx, callId)).toBe('queued');
+    const pending = await ctx.app.db.query(`SELECT count(*)::int AS n FROM call_offers WHERE agent_id = $1 AND status = 'offered'`, [solo.id]);
+    expect(pending.rows[0].n).toBe(1);
   });
 
   it('la base de datos rechaza un segundo ganador aunque el código fallara (índices únicos parciales)', async () => {

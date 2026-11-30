@@ -141,7 +141,9 @@ export class Engine {
   /**
    * Ejecuta `fn` en una transacción. Las notificaciones y tareas de seguimiento solo corren
    * si la transacción confirma. Si PostgreSQL aborta por deadlock (40P01) o serialización (40001),
-   * se reintenta: dos reclamos que se cruzan pueden bloquear filas en orden inverso.
+   * se reintenta: dos reclamos que se cruzan pueden bloquear filas en orden inverso. También se
+   * reintenta si dos despachos le ofrecen una llamada al mismo agente a la vez (índice
+   * one_pending_offer_per_agent).
    */
   private async run<T>(fn: (c: TxContext) => Promise<T>): Promise<T> {
     let ctx!: TxContext;
@@ -154,8 +156,12 @@ export class Engine {
         });
         break;
       } catch (err) {
-        const code = (err as { code?: string }).code;
-        if ((code === '40P01' || code === '40001') && attempt < 5) {
+        const { code, constraint } = err as { code?: string; constraint?: string };
+        // 23505 en one_pending_offer_per_agent: otro despacho le ofreció una llamada al mismo
+        // agente al mismo tiempo. En el reintento ese agente ya no figura como libre.
+        const retryable = code === '40P01' || code === '40001'
+          || (code === '23505' && constraint === 'one_pending_offer_per_agent');
+        if (retryable && attempt < 5) {
           this.txRetries++;
           await new Promise((r) => setTimeout(r, Math.random() * 10 * attempt));
           continue;

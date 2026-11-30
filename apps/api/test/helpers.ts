@@ -187,13 +187,16 @@ export function waitForOffer(agent: TestAgent, callId: string, timeoutMs = 5_000
 }
 
 /**
- * Espera a que alguna consulta de la base de prueba quede bloqueada esperando un lock.
+ * Espera a que una consulta que contenga `queryLike` quede bloqueada esperando un lock. Filtrar por
+ * el texto evita confundirla con otra consulta bloqueada a la vez (por ejemplo, la confirmación de entrega).
  * Reemplaza los sleep fijos en las pruebas de carreras: funciona igual en una máquina lenta.
  */
-export async function waitForLockWait(ctx: TestContext, timeoutMs = 5_000) {
+export async function waitForLockWait(ctx: TestContext, queryLike: string, timeoutMs = 5_000) {
   await waitUntil(async () => {
     const { rowCount } = await ctx.app.db.query(
-      `SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`);
+      `SELECT 1 FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND query ILIKE $1`,
+      [`%${queryLike}%`]);
     return rowCount;
-  }, timeoutMs, 'a query blocked on a lock');
+  }, timeoutMs, `a query like "${queryLike}" blocked on a lock`);
 }

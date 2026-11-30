@@ -70,7 +70,7 @@ El detalle de estados, tiempos y reglas está en [DESIGN.md](DESIGN.md).
 
 ### La garantía de asignación única vive en PostgreSQL
 
-Reclamar es un `UPDATE calls SET status = 'assigned' ... WHERE status = 'ringing'` dentro de una transacción. PostgreSQL serializa los reclamos sobre la fila de la llamada: el primero que confirma gana y los demás ven `0 filas`. Dos índices únicos parciales actúan como red de seguridad. El frontend no decide nada: solo muestra lo que el backend respondió. Detalle en [DESIGN.md](DESIGN.md#garantía-de-asignación-única).
+Reclamar es un `UPDATE calls SET status = 'assigned' ... WHERE status = 'ringing'` dentro de una transacción. PostgreSQL serializa los reclamos sobre la fila de la llamada: el primero que confirma gana y los demás ven `0 filas`. Tres índices únicos parciales actúan como red de seguridad: un ganador por llamada, una llamada activa por agente y una oferta pendiente por agente. El frontend no decide nada: solo muestra lo que el backend respondió. Detalle en [DESIGN.md](DESIGN.md#garantía-de-asignación-única).
 
 Se evaluó hacer el reclamo con un script Lua en Redis. Es más rápido, pero obliga a mantener dos fuentes de verdad sincronizadas (Redis decide, PostgreSQL registra) y abre una ventana de inconsistencia si una de las dos escrituras falla. Con PostgreSQL el reclamo tarda pocos milisegundos y no hay nada que sincronizar.
 
@@ -139,4 +139,3 @@ Para tener varios proveedores a la vez, se registran varios adaptadores en `prov
 - **Bus en proceso:** un evento emitido por una instancia que muere justo después del `COMMIT` podría no llegar al panel. El estado en PostgreSQL es correcto y el panel se resincroniza al reconectar, pero no hay entrega garantizada de notificaciones. En producción: outbox transaccional con un publicador.
 - **Temporizador de gracia en memoria:** si la instancia que lo programó muere, el agente no pasa a `offline` por ese camino. Igual deja de ser elegible, porque su presencia expira en Redis. La corrección es que el barrido también revise la presencia.
 - **Fan-out adaptativo con conteo aproximado:** el número de llamadas esperando se lee sin bloqueo, así que dos despachos simultáneos pueden repartir distinto de lo ideal. Afecta la eficiencia del reparto, nunca la asignación única.
-- **El tope de una oferta por agente es de mejor esfuerzo** ante carreras entre despachos. Si un agente llegara a tener dos ofertas, igual solo puede ganar una llamada: lo impiden el `UPDATE` sobre el agente y el índice `one_active_call_per_agent`, y hay una prueba que lo verifica.
