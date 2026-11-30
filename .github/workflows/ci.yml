@@ -1,0 +1,42 @@
+# Compila la API y el panel y ejecuta las pruebas contra PostgreSQL y Redis reales,
+# con los mismos servicios y configuración que docker-compose.yml (ver README).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: PostgreSQL 16 y Redis 7 (docker-compose.yml)
+        run: docker compose up -d --wait postgres redis
+
+      - name: Dependencias
+        run: npm ci
+
+      - name: Build y tipos (API y panel)
+        run: npm run build
+
+      - name: Pruebas (34, contra PostgreSQL y Redis reales)
+        run: npm test
+
+      - name: Registros de los servicios si algo falla
+        if: failure()
+        run: docker compose logs postgres redis
