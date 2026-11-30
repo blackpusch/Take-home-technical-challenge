@@ -1,0 +1,35 @@
+import 'dotenv/config';
+import { z } from 'zod';
+
+const schema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().int().default(3000),
+  DATABASE_URL: z.string().default('postgres://ecomfy:ecomfy@localhost:5432/ecomfy'),
+  DATABASE_POOL_SIZE: z.coerce.number().int().default(20),
+  REDIS_URL: z.string().default('redis://localhost:6379/0'),
+  CORS_ORIGIN: z.string().default('http://localhost:5173'),
+
+  // Secretos. Los valores por defecto solo sirven para desarrollo local.
+  ADMIN_API_KEY: z.string().min(16).default('dev-admin-key-change-me'),
+  WEBHOOK_SECRET: z.string().min(16).default('dev-webhook-secret-change-me'),
+
+  // Ciclo de vida (ver docs/DESIGN.md).
+  RING_TIMEOUT_MS: z.coerce.number().int().positive().default(20_000),
+  QUEUE_TIMEOUT_MS: z.coerce.number().int().positive().default(60_000),
+  BRIDGE_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  AGENT_GRACE_MS: z.coerce.number().int().nonnegative().default(15_000),
+  SWEEP_INTERVAL_MS: z.coerce.number().int().nonnegative().default(250),
+  PRESENCE_TTL_MS: z.coerce.number().int().positive().default(30_000),
+
+  // Proveedor de telefonía simulado.
+  PROVIDER: z.enum(['simulator']).default('simulator'),
+  SIM_BRIDGE_MIN_MS: z.coerce.number().int().nonnegative().default(200),
+  SIM_BRIDGE_MAX_MS: z.coerce.number().int().nonnegative().default(700),
+  SIM_BRIDGE_FAILURE_RATE: z.coerce.number().min(0).max(1).default(0),
+});
+
+export type Config = z.infer<typeof schema>;
+
+export function loadConfig(overrides: Partial<Record<keyof Config, unknown>> = {}): Config {
+  return schema.parse({ ...process.env, ...overrides });
+}

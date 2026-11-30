@@ -1,0 +1,168 @@
+import type { Db } from '../db/pool.js';
+import type { Presence } from '../infra/redis.js';
+
+const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+
+/** Consultas de solo lectura para el panel de monitoreo. */
+export class Queries {
+  constructor(private db: Db, private presence: Presence, private engineStats: () => { txRetries: number }) {}
+
+  async listCalls(limit = 100) {
+    const { rows } = await this.db.query(
+      `SELECT c.id, c.provider_call_id, c.from_number, c.campaign, c.product, c.status, c.end_reason,
+              c.winner_agent_id, a.name AS winner_name,
+              c.received_at, c.ringing_at, c.assigned_at, c.connected_at, c.ended_at,
+              EXTRACT(EPOCH FROM (c.assigned_at - c.received_at)) * 1000 AS time_to_assign_ms,
+              CASE WHEN c.ringing_at IS NULL THEN NULL
+                   ELSE EXTRACT(EPOCH FROM (COALESCE(c.assigned_at, c.ended_at, clock_timestamp()) - c.ringing_at)) * 1000
+              END AS ring_ms,
+              EXTRACT(EPOCH FROM (c.connected_at - c.assigned_at)) * 1000 AS provider_connect_ms,
+              EXTRACT(EPOCH FROM (c.received_at - c.provider_created_at)) * 1000 AS webhook_lag_ms,
+              (SELECT count(*) FROM call_offers o WHERE o.call_id = c.id)::int AS offers
+         FROM calls c LEFT JOIN agents a ON a.id = c.winner_agent_id
+        ORDER BY c.received_at DESC
+        LIMIT $1`,
+      [limit],
+    );
+    return rows.map((r) => ({
+      ...r,
+      time_to_assign_ms: num(r.time_to_assign_ms),
+      ring_ms: num(r.ring_ms),
+      provider_connect_ms: num(r.provider_connect_ms),
+      webhook_lag_ms: num(r.webhook_lag_ms),
+    }));
+  }
+
+  async getCall(id: string) {
+    const call = await this.db.query('SELECT * FROM calls WHERE id = $1', [id]);
+    if (!call.rows[0]) return null;
+    const offers = await this.db.query(
+      `SELECT o.*, a.name AS agent_name,
+              EXTRACT(EPOCH FROM (o.delivered_at - o.offered_at)) * 1000 AS delivery_ms,
+              EXTRACT(EPOCH FROM (o.responded_at - o.offered_at)) * 1000 AS response_ms
+         FROM call_offers o JOIN agents a ON a.id = o.agent_id WHERE o.call_id = $1 ORDER BY o.offered_at`,
+      [id],
+    );
+    const events = await this.db.query('SELECT * FROM call_events WHERE call_id = $1 ORDER BY id', [id]);
+    return {
+      call: call.rows[0],
+      offers: offers.rows.map((o) => ({ ...o, delivery_ms: num(o.delivery_ms), response_ms: num(o.response_ms) })),
+      events: events.rows,
+    };
+  }
+
+  async listAgents() {
+    const { rows } = await this.db.query(
+      `SELECT a.id, a.name, a.status, a.campaigns, a.products, a.created_at, a.status_changed_at,
+              count(o.call_id)::int AS offers_received,
+              count(*) FILTER (WHERE o.status = 'accepted')::int AS accepted,
+              count(*) FILTER (WHERE o.status = 'rejected')::int AS rejected,
+              count(*) FILTER (WHERE o.status IN ('lost', 'expired'))::int AS missed,
+              avg(EXTRACT(EPOCH FROM (o.responded_at - o.offered_at)) * 1000)
+                FILTER (WHERE o.status = 'accepted') AS avg_accept_ms,
+              (SELECT c.id FROM calls c WHERE c.winner_agent_id = a.id AND c.status IN ('assigned', 'connected') LIMIT 1)
+                AS active_call_id
+         FROM agents a LEFT JOIN call_offers o ON o.agent_id = a.id
+        GROUP BY a.id
+        ORDER BY a.name`,
+    );
+    const online = new Set(await this.presence.filterOnline(rows.map((r) => r.id)));
+    return rows.map((r) => ({ ...r, avg_accept_ms: num(r.avg_accept_ms), online: online.has(r.id) }));
+  }
+
+  async recentEvents(limit = 100) {
+    const { rows } = await this.db.query(
+      `SELECT e.id, e.call_id, e.agent_id, a.name AS agent_name, e.type, e.payload, e.at
+         FROM call_events e LEFT JOIN agents a ON a.id = e.agent_id
+        ORDER BY e.id DESC LIMIT $1`,
+      [limit],
+    );
+    return rows;
+  }
+
+  /**
+   * Indicadores del panel. Ventana: últimos `windowMinutes` minutos.
+   * Los mínimos del enunciado más los que hacen falta para operar (ver docs/METRICS.md).
+   */
+  async metrics(windowMinutes = 60) {
+    const since = `clock_timestamp() - make_interval(mins => $1)`;
+    const calls = await this.db.query(
+      `SELECT
+         count(*)::int AS incoming,
+         count(*) FILTER (WHERE status IN ('received', 'queued', 'ringing'))::int AS distributing,
+         count(*) FILTER (WHERE status = 'queued')::int AS queued,
+         count(*) FILTER (WHERE status = 'ringing')::int AS ringing,
+         count(*) FILTER (WHERE assigned_at IS NOT NULL)::int AS assigned,
+         count(*) FILTER (WHERE status IN ('assigned', 'connected'))::int AS in_progress,
+         count(*) FILTER (WHERE status = 'completed')::int AS completed,
+         count(*) FILTER (WHERE status IN ('no_answer', 'no_agents'))::int AS unanswered,
+         count(*) FILTER (WHERE status = 'no_agents')::int AS no_agents,
+         count(*) FILTER (WHERE status = 'abandoned')::int AS abandoned,
+         count(*) FILTER (WHERE status = 'failed')::int AS failed,
+         avg(EXTRACT(EPOCH FROM (assigned_at - received_at)) * 1000) AS avg_assign_ms,
+         percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (assigned_at - received_at)) * 1000) AS p95_assign_ms,
+         avg(EXTRACT(EPOCH FROM (COALESCE(assigned_at, ended_at) - ringing_at)) * 1000)
+           FILTER (WHERE ringing_at IS NOT NULL AND COALESCE(assigned_at, ended_at) IS NOT NULL) AS avg_ring_ms,
+         avg(EXTRACT(EPOCH FROM (connected_at - assigned_at)) * 1000) AS avg_provider_connect_ms,
+         max(EXTRACT(EPOCH FROM (clock_timestamp() - received_at)) * 1000) FILTER (WHERE status = 'queued') AS oldest_queued_ms
+       FROM calls WHERE received_at >= ${since}`,
+      [windowMinutes],
+    );
+    const offers = await this.db.query(
+      `SELECT
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (delivered_at - offered_at)) * 1000) AS p50_delivery_ms,
+         percentile_cont(0.95) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (delivered_at - offered_at)) * 1000) AS p95_delivery_ms,
+         count(*) FILTER (WHERE delivered_at IS NULL AND status <> 'offered')::int AS undelivered
+       FROM call_offers WHERE offered_at >= ${since}`,
+      [windowMinutes],
+    );
+    const conflicts = await this.db.query(
+      `SELECT count(*)::int AS lost_races FROM call_events
+        WHERE type = 'claim.lost' AND payload->>'reason' = 'already_taken' AND at >= ${since}`,
+      [windowMinutes],
+    );
+    const agents = await this.db.query(`SELECT id, status FROM agents`);
+    const online = new Set(await this.presence.filterOnline(agents.rows.map((a) => a.id)));
+    const c = calls.rows[0];
+    const o = offers.rows[0];
+    const answeredBase = c.assigned + c.unanswered + c.abandoned;
+    return {
+      windowMinutes,
+      calls: {
+        incoming: c.incoming,
+        distributing: c.distributing,
+        queued: c.queued,
+        ringing: c.ringing,
+        assigned: c.assigned,
+        inProgress: c.in_progress,
+        completed: c.completed,
+        unanswered: c.unanswered,
+        noAgents: c.no_agents,
+        abandoned: c.abandoned,
+        failed: c.failed,
+      },
+      agents: {
+        available: agents.rows.filter((a) => a.status === 'available' && online.has(a.id)).length,
+        busy: agents.rows.filter((a) => a.status === 'busy').length,
+        offline: agents.rows.filter((a) => a.status === 'offline').length,
+        online: online.size,
+      },
+      timings: {
+        avgAssignMs: num(c.avg_assign_ms),
+        p95AssignMs: num(c.p95_assign_ms),
+        avgRingMs: num(c.avg_ring_ms),
+        avgProviderConnectMs: num(c.avg_provider_connect_ms),
+        p50DeliveryMs: num(o.p50_delivery_ms),
+        p95DeliveryMs: num(o.p95_delivery_ms),
+        oldestQueuedMs: num(c.oldest_queued_ms),
+      },
+      health: {
+        answerRate: answeredBase ? c.assigned / answeredBase : null,
+        abandonRate: answeredBase ? c.abandoned / answeredBase : null,
+        lostRaces: conflicts.rows[0].lost_races,
+        undeliveredOffers: o.undelivered,
+        txRetries: this.engineStats().txRetries,
+      },
+    };
+  }
+}
