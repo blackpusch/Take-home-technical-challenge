@@ -1,0 +1,62 @@
+# Levanta todo:            docker compose up --build        -> panel en http://localhost:8080
+# Corre las pruebas:       docker compose run --rm test
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ecomfy
+      POSTGRES_PASSWORD: ecomfy
+      POSTGRES_DB: ecomfy
+    command: ["postgres", "-c", "max_connections=200"]
+    volumes:
+      - ./docker/initdb.sql:/docker-entrypoint-initdb.d/initdb.sql:ro
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ecomfy -d ecomfy"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: { context: ., dockerfile: apps/api/Dockerfile }
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://ecomfy:ecomfy@postgres:5432/ecomfy
+      REDIS_URL: redis://redis:6379/0
+      CORS_ORIGIN: http://localhost:8080,http://localhost:5173
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key-change-me}
+      WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-webhook-secret-change-me}
+    ports: ["3000:3000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        VITE_ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key-change-me}
+    ports: ["8080:80"]
+    depends_on: [api]
+
+  test:
+    build: { context: ., dockerfile: apps/api/Dockerfile }
+    profiles: ["test"]
+    working_dir: /app/apps/api
+    command: ["npx", "vitest", "run"]
+    environment:
+      TEST_DATABASE_URL: postgres://ecomfy:ecomfy@postgres:5432/ecomfy_test
+      TEST_REDIS_URL: redis://redis:6379/15
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
