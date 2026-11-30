@@ -41,6 +41,10 @@ Medidos el 30 de noviembre de 2026 en una máquina de **2 vCPU y 7 GB de RAM**, 
 | Llamadas con más de un ganador | **0** | **0** |
 | Agentes con dos llamadas activas | **0** | **0** |
 
+### Nota sobre mediciones repetidas (rama fix/review-findings)
+
+Los números de la tabla son anteriores a las correcciones de la rama `fix/review-findings`. Al repetir la corrida de 500 llamadas y 100 agentes en otra máquina, alternando el código anterior y el nuevo, la duración total varió entre 20 y 49 s **con el mismo código**: el ruido de la máquina es mayor que cualquier diferencia entre versiones. En esas corridas, el código nuevo dio p95 de asignación de 18 a 20 s frente a 15 a 16 s del anterior, con más reintentos (los choques con el índice `one_pending_offer_per_agent` se cuentan ahí). Con tan pocas corridas no se puede afirmar una regresión ni una mejora; para comparar versiones hace falta una máquina dedicada y varias corridas por versión. En todas las corridas, las invariantes de asignación única dieron 0.
+
 ## Cómo leer los números
 
 **La respuesta del webhook tiene dos mediciones y las dos importan.** El servidor tarda 40 ms en procesar cada webhook (log de Fastify, `responseTime`). El cliente ve 1,5 s porque las 500 conexiones abren a la vez contra un solo proceso de Node, en una máquina de 2 núcleos que comparte CPU con PostgreSQL, Redis y el propio generador. Ese tiempo es espera fuera del servidor. Con el generador en otra máquina y el backend en dos instancias, debería acercarse a la cifra del servidor; no lo medí.

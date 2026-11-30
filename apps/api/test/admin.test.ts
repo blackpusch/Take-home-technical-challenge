@@ -17,6 +17,9 @@ describe('administración', () => {
     const res = await admin(ctx, '/api/metrics?window=abc');
     expect(res.status).toBe(200);
     expect((await res.json()).windowMinutes).toBe(60);
+    // Un número fuera de rango se acota, no cae en el valor por defecto.
+    expect((await (await admin(ctx, '/api/metrics?window=0')).json()).windowMinutes).toBe(1);
+    expect((await (await admin(ctx, '/api/metrics?window=99999')).json()).windowMinutes).toBe(1440);
   });
 
   it('la tasa de respuesta no cuenta dos veces una llamada asignada que luego se abandonó', async () => {
