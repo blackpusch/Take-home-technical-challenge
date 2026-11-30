@@ -13,7 +13,8 @@ stateDiagram-v2
     queued --> no_agents: vence QUEUE_TIMEOUT_MS
     queued --> abandoned: el prospecto cuelga
     ringing --> assigned: un agente gana la llamada
-    ringing --> no_answer: vence RING_TIMEOUT_MS o nadie queda por responder
+    ringing --> queued: nadie tiene la oferta pendiente (rechazos, desconexiones)
+    ringing --> no_answer: vence RING_TIMEOUT_MS
     ringing --> abandoned: el prospecto cuelga
     assigned --> connected: el proveedor confirma el puente (call.bridged)
     assigned --> failed: el puente falla o vence BRIDGE_TIMEOUT_MS
@@ -29,13 +30,13 @@ stateDiagram-v2
 | Estado | Significado |
 | --- | --- |
 | `received` | El webhook llegó y la llamada se registró. Es transitorio: dura lo que tarda el despacho. |
-| `queued` | No había agentes elegibles. El prospecto escucharía música de espera. |
-| `ringing` | La llamada suena en todos los agentes elegibles a la vez. |
+| `queued` | No había agentes libres, o los que tenían la oferta la rechazaron o se desconectaron. El prospecto escucharía música de espera. |
+| `ringing` | La llamada suena a la vez en los agentes libres elegidos (ver "Distribución"). |
 | `assigned` | Un agente la reclamó. El backend ya decidió el ganador; falta que el proveedor conecte las piernas. |
 | `connected` | El proveedor confirmó el puente. Hay conversación. |
 | `completed` | Terminó una llamada conectada. |
-| `no_answer` | Sonó y nadie la tomó: venció el tiempo, o todos rechazaron o se desconectaron. |
-| `no_agents` | Esperó en cola y nunca hubo un agente elegible. |
+| `no_answer` | Sonó durante RING_TIMEOUT_MS y nadie la tomó. |
+| `no_agents` | Esperó en cola QUEUE_TIMEOUT_MS y ningún agente la tomó. |
 | `abandoned` | El prospecto colgó antes de conectar. |
 | `failed` | El proveedor no pudo conectar al agente ganador. |
 
@@ -47,21 +48,34 @@ Cada transición es un `UPDATE ... WHERE status IN (<estados de origen permitido
 | --- | --- | --- |
 | ¿Cuánto suena una llamada antes de darse por no contestada? | 20 segundos, unos 4 timbres. Más tiempo aumenta el abandono del prospecto; menos tiempo no deja reaccionar a un agente que tiene que cambiar de pestaña. | `RING_TIMEOUT_MS=20000` |
 | ¿Qué pasa con el estado del agente que gana? | Pasa a `busy` en la misma transacción en la que gana. Sus demás ofertas pendientes se cancelan en esa transacción. | — |
-| ¿Cuándo vuelve a estar disponible? | Cuando la llamada termina (`completed`, `abandoned` o `failed`), siempre que no se haya pausado a mano. Vuelve directo a `available`, sin tiempo de post-llamada (mejora futura). | — |
+| ¿Cuándo vuelve a estar disponible? | Cuando la llamada termina (`completed`, `abandoned` o `failed`) vuelve directo a `available` y recibe la llamada más antigua de la cola, si hay. No hay tiempo de post-llamada (mejora futura). Mientras está en llamada no puede cambiar su estado a mano. | — |
 | ¿Cómo termina una llamada? | Cuelga el agente (`POST /api/calls/:id/hangup` o desde la consola) o cuelga el prospecto (webhook `call.hangup`). Ambos llevan a `completed`. | — |
 | ¿Qué pasa si el prospecto cuelga mientras suena? | La llamada pasa a `abandoned`, todas las ofertas se cancelan y los agentes reciben `call.cancelled`. Si un agente intenta aceptarla después, recibe `call_not_ringing`. | — |
 | ¿Qué pasa si no hay agentes elegibles? | La llamada entra en cola. Cuando un agente elegible queda disponible, empieza a sonar. Si en 60 segundos no aparece nadie, termina en `no_agents`; en producción se desviaría a buzón o a una tarea de callback. | `QUEUE_TIMEOUT_MS=60000` |
 
 ## Elegibilidad
 
-Un agente es elegible para una llamada si cumple las cuatro condiciones:
+Un agente es elegible para una llamada si cumple las cinco condiciones:
 
 1. Su estado es `available`.
 2. La campaña de la llamada está en sus campañas.
 3. El producto de la llamada está en sus productos.
 4. Está conectado en este momento: tiene al menos un socket con latido reciente en Redis.
+5. No está sonando con otra llamada y no rechazó esta.
 
 La cuarta condición evita hacer sonar la llamada en un agente que figura como disponible pero cerró el navegador.
+
+## Distribución
+
+El enunciado pide que la llamada suene a la vez en todos los agentes elegibles. Eso se cumple siempre que haya más agentes libres que llamadas esperando. Para la alta concurrencia hacen falta tres reglas más:
+
+1. **Una oferta a la vez por agente.** Un teléfono no puede sonar con 50 llamadas a la vez. Además, si cada agente recibe todas las llamadas, cada reclamo tiene que cancelar decenas de ofertas y la base de datos se llena de esperas por bloqueos. La primera versión del motor lo hacía así, y la prueba de 100 llamadas con 20 agentes lo demostró: las 30 conexiones quedaron esperando bloqueos.
+2. **Fan-out adaptativo.** Cada llamada suena en `max(1, ⌊agentes libres / llamadas esperando⌋)` agentes, empezando por los que llevan más tiempo disponibles. Con 10 agentes libres y 1 llamada, suena en los 10. Con 10 agentes y 5 llamadas, cada una suena en 2. Así no quedan 19 agentes mirando una sola llamada mientras otras esperan.
+3. **Orden de llegada.** Una llamada nueva no adelanta a las que ya están en cola con la misma campaña y producto. Cuando un agente queda libre, recibe la más antigua.
+
+Dos despachos simultáneos nunca eligen al mismo agente libre: la consulta de candidatos usa `FOR NO KEY UPDATE SKIP LOCKED`, así que un despacho salta a los agentes que otro está tomando, en vez de esperarlo.
+
+Mientras el prospecto siga en línea, la llamada no se descarta. Si nadie tiene la oferta pendiente (todos rechazaron o se desconectaron), vuelve a la cola. A quien la rechazó no se le vuelve a ofrecer; a quien la perdió por estar ocupado, por desconectarse o porque expiró, sí. Solo se cierra por tiempo: `no_answer` si sonó RING_TIMEOUT_MS sin que nadie la tomara, `no_agents` si esperó en cola QUEUE_TIMEOUT_MS desde que entró por primera vez.
 
 ## Garantía de asignación única
 
@@ -93,7 +107,7 @@ El orden de bloqueo es siempre llamada primero y agente después, así que dos r
 
 ## Desconexiones
 
-- **El agente pierde conexión antes de aceptar:** en cuanto Redis registra que no le quedan sockets, sus ofertas pendientes pasan a `lost` y ya no puede reclamarlas. La llamada sigue sonando en los demás. Si no queda nadie más con oferta pendiente, se intenta ofrecer a otros agentes elegibles; si no hay, termina en `no_answer` sin esperar los 20 segundos. Si el agente no se reconecta en `AGENT_GRACE_MS` (15 s), su estado pasa a `offline`.
+- **El agente pierde conexión antes de aceptar:** en cuanto Redis registra que no le quedan sockets, sus ofertas pendientes pasan a `lost` y ya no puede reclamarlas, ni por WebSocket ni por REST. La llamada sigue sonando en los demás. Si no queda nadie con la oferta pendiente, se ofrece a otro agente libre o vuelve a la cola. Si el agente se reconecta dentro de `AGENT_GRACE_MS` (15 s) sigue disponible y puede recibirla de nuevo; si no, su estado pasa a `offline`.
 - **El agente pierde conexión justo después de aceptar:** la asignación ya está confirmada en la base de datos y el proveedor conecta la voz por su cuenta; el WebSocket solo transporta avisos, no el audio. La llamada sigue en curso. Al reconectarse, el agente recibe un `agent.sync` con su llamada activa. Si nunca vuelve, la llamada termina cuando cuelga el prospecto (webhook del proveedor), igual que con cualquier llamada telefónica.
 
 ## Tiempos que se miden

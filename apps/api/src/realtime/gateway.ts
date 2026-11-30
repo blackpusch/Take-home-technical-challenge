@@ -103,6 +103,10 @@ export class Gateway {
       return;
     }
     const agentId: string = socket.data.agentId;
+    // Los manejadores se registran antes de cualquier await: si no, un evento que el cliente
+    // envía apenas se conecta podría llegar antes de que exista el listener y perderse.
+    this.registerAgentHandlers(socket, agentId);
+
     await socket.join(`agent:${agentId}`);
     const timer = this.graceTimers.get(agentId);
     if (timer) {
@@ -110,9 +114,12 @@ export class Gateway {
       this.graceTimers.delete(agentId);
     }
     await this.d.presence.add(agentId, socket.id);
-    socket.emit('agent.sync', await this.agentSnapshot(agentId));
     await this.d.engine.agentConnected(agentId).catch((err) => this.d.log.error({ err }, 'agentConnected failed'));
+    // El cliente espera agent.sync como señal de "listo": se envía al final.
+    socket.emit('agent.sync', await this.agentSnapshot(agentId));
+  }
 
+  private registerAgentHandlers(socket: Socket, agentId: string) {
     socket.on('offer.delivered', async (payload: unknown) => {
       const parsed = callIdSchema.safeParse(payload);
       if (parsed.success) await this.d.engine.markDelivered(parsed.data.callId, agentId).catch(() => undefined);

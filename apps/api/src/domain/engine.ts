@@ -225,9 +225,16 @@ export class Engine {
   // ---------------------------------------------------------------- distribución
 
   /**
-   * Ofrece la llamada a todos los agentes elegibles que aún no la recibieron.
-   * Si no hay ninguno: la encola (si acaba de llegar) o la cierra como no contestada
-   * (si estaba sonando y ya nadie tiene la oferta pendiente).
+   * Hace sonar la llamada en agentes libres. Reglas (ver docs/DESIGN.md, "Distribución"):
+   *
+   * - Una oferta a la vez por agente: un agente que está sonando con otra llamada no está libre.
+   * - Fan-out adaptativo: con poca carga suena en todos los agentes libres; si hay más llamadas
+   *   esperando que agentes libres, los agentes se reparten entre las llamadas.
+   * - Orden de llegada: una llamada nueva no adelanta a las que ya esperan en cola.
+   * - Mientras el prospecto siga en línea la llamada no se descarta: si nadie tiene la oferta
+   *   pendiente, vuelve a la cola. Solo se cierra por tiempo (sweep) o porque cuelga.
+   * - A quien rechazó la llamada no se le vuelve a ofrecer. A quien la perdió por estar ocupado,
+   *   desconectarse o por expiración, sí.
    */
   async dispatch(callId: string): Promise<void> {
     await this.run(async (c) => {
@@ -235,86 +242,146 @@ export class Engine {
       const call = rows[0];
       if (!call || !['received', 'queued', 'ringing'].includes(call.status)) return;
 
-      const candidates = await c.tx.query<{ id: string }>(
+      if (call.status === 'ringing') {
+        const pending = await c.tx.query("SELECT 1 FROM call_offers WHERE call_id = $1 AND status = 'offered' LIMIT 1", [call.id]);
+        if (pending.rowCount) return; // sigue sonando en otros agentes
+      }
+
+      if (call.status === 'received') {
+        const ahead = await c.tx.query(
+          `SELECT 1 FROM calls WHERE status = 'queued' AND campaign = $1 AND product = $2 AND received_at < $3 LIMIT 1`,
+          [call.campaign, call.product, call.received_at],
+        );
+        if (ahead.rowCount) {
+          await this.enqueue(c, call, 'waiting_in_line');
+          c.then(() => this.drainQueue(call.campaign, call.product));
+          return;
+        }
+      }
+
+      // FOR NO KEY UPDATE SKIP LOCKED: si otro despacho simultáneo está tomando a un agente,
+      // este lo salta en vez de esperarlo. Así dos llamadas nunca eligen al mismo agente libre.
+      const free = await c.tx.query<{ id: string }>(
         `SELECT a.id FROM agents a
           WHERE a.status = 'available' AND $1 = ANY(a.campaigns) AND $2 = ANY(a.products)
-            AND NOT EXISTS (SELECT 1 FROM call_offers o WHERE o.call_id = $3 AND o.agent_id = a.id)`,
+            AND NOT EXISTS (SELECT 1 FROM call_offers o WHERE o.agent_id = a.id AND o.status = 'offered')
+            AND NOT EXISTS (SELECT 1 FROM call_offers o
+                             WHERE o.call_id = $3 AND o.agent_id = a.id AND o.status IN ('rejected', 'accepted'))
+          ORDER BY a.status_changed_at
+          FOR NO KEY UPDATE OF a SKIP LOCKED`,
         [call.campaign, call.product, call.id],
       );
-      const eligible = await this.d.presence.filterOnline(candidates.rows.map((r) => r.id));
+      const online = await this.d.presence.filterOnline(free.rows.map((r) => r.id));
+      if (!online.length) {
+        await this.enqueue(c, call, call.status === 'received' ? 'no_eligible_agents' : 'no_pending_offers');
+        return;
+      }
 
-      if (!eligible.length) {
-        if (call.status === 'received') {
-          const q = await c.tx.query<CallRow>(
-            `UPDATE calls SET status = 'queued', queued_at = clock_timestamp(),
-                    queue_deadline = clock_timestamp() + make_interval(secs => $2::float8 / 1000)
-              WHERE id = $1 RETURNING *`,
-            [call.id, this.d.config.QUEUE_TIMEOUT_MS],
-          );
-          await this.logEvent(c, call.id, null, 'call.queued', { reason: 'no_eligible_agents' });
-          c.notify('call.updated', { call: q.rows[0]! });
-        } else if (call.status === 'ringing') {
-          const pending = await c.tx.query(
-            "SELECT 1 FROM call_offers WHERE call_id = $1 AND status = 'offered' LIMIT 1", [call.id]);
-          if (!pending.rowCount) await this.closeUnanswered(c, call.id, 'no_agents_left');
-        }
+      const waiting = await c.tx.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM calls WHERE status IN ('received', 'queued') AND campaign = $1 AND product = $2`,
+        [call.campaign, call.product],
+      );
+      const competing = Math.max(1, waiting.rows[0]!.n + (call.status === 'ringing' ? 1 : 0));
+      const chosen = online.slice(0, Math.max(1, Math.floor(online.length / competing)));
+
+      const inserted = await c.tx.query<{ agent_id: string }>(
+        `INSERT INTO call_offers (call_id, agent_id) SELECT $1, unnest($2::uuid[])
+         ON CONFLICT (call_id, agent_id) DO UPDATE
+           SET status = 'offered', offered_at = clock_timestamp(), delivered_at = NULL, responded_at = NULL
+           WHERE call_offers.status IN ('cancelled', 'lost', 'expired')
+         RETURNING agent_id`,
+        [call.id, chosen],
+      );
+      const offered = inserted.rows.map((r) => r.agent_id);
+      if (!offered.length) {
+        await this.enqueue(c, call, 'no_pending_offers');
         return;
       }
 
       let current = call;
       if (call.status !== 'ringing') {
         const r = await c.tx.query<CallRow>(
-          `UPDATE calls SET status = 'ringing', ringing_at = clock_timestamp(), queue_deadline = NULL,
+          `UPDATE calls SET status = 'ringing', ringing_at = COALESCE(ringing_at, clock_timestamp()), queue_deadline = NULL,
                   ring_deadline = clock_timestamp() + make_interval(secs => $2::float8 / 1000)
             WHERE id = $1 RETURNING *`,
           [call.id, this.d.config.RING_TIMEOUT_MS],
         );
         current = r.rows[0]!;
-        await this.logEvent(c, call.id, null, 'call.ringing', { agents: eligible.length });
+        await this.logEvent(c, call.id, null, 'call.ringing', { agents: offered.length, freeAgents: online.length, competing });
       }
-      await c.tx.query(
-        `INSERT INTO call_offers (call_id, agent_id) SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING`,
-        [call.id, eligible],
-      );
-      for (const agentId of eligible) await this.logEvent(c, call.id, agentId, 'offer.sent');
+      await this.logOfferEvents(c, call.id, offered, 'offer.sent');
       c.notify('call.updated', { call: current });
-      c.notify('offer.created', { call: current, agentIds: eligible });
+      c.notify('offer.created', { call: current, agentIds: offered });
     });
   }
 
-  private async closeUnanswered(c: TxContext, callId: string, reason: string) {
+  private async enqueue(c: TxContext, call: CallRow, reason: string) {
+    if (call.status === 'queued') return;
     const { rows } = await c.tx.query<CallRow>(
-      `UPDATE calls SET status = 'no_answer', ended_at = clock_timestamp(), end_reason = $2, ring_deadline = NULL
-        WHERE id = $1 AND status = 'ringing' RETURNING *`,
-      [callId, reason],
+      `UPDATE calls SET status = 'queued', ring_deadline = NULL,
+              queued_at = COALESCE(queued_at, clock_timestamp()),
+              queue_deadline = COALESCE(queued_at, clock_timestamp()) + make_interval(secs => $2::float8 / 1000)
+        WHERE id = $1 RETURNING *`,
+      [call.id, this.d.config.QUEUE_TIMEOUT_MS],
     );
-    if (!rows[0]) return;
-    await this.withdrawOffers(c, callId, 'expired');
-    await this.logEvent(c, callId, null, 'call.no_answer', { reason });
-    c.notify('call.updated', { call: rows[0] });
+    await this.logEvent(c, call.id, null, 'call.queued', { reason });
+    c.notify('call.updated', { call: rows[0]! });
   }
 
+  /** Un solo INSERT para todos los eventos de oferta (evita una ida y vuelta por agente). */
+  private async logOfferEvents(c: TxContext, callId: string, agentIds: string[], type: string) {
+    const { rows } = await c.tx.query<{ agent_id: string; at: Date }>(
+      `INSERT INTO call_events (call_id, agent_id, type) SELECT $1, unnest($2::uuid[]), $3 RETURNING agent_id, at`,
+      [callId, agentIds, type],
+    );
+    for (const r of rows) c.notify('event.logged', { callId, agentId: r.agent_id, type, payload: {}, at: r.at.toISOString() });
+  }
+
+  /** Retira las ofertas pendientes de una llamada; los agentes quedan libres para otras llamadas. */
   private async withdrawOffers(c: TxContext, callId: string, status: 'cancelled' | 'expired') {
     const { rows } = await c.tx.query<{ agent_id: string }>(
       `UPDATE call_offers SET status = $2 WHERE call_id = $1 AND status = 'offered' RETURNING agent_id`,
       [callId, status],
     );
-    if (rows.length) c.notify('offer.withdrawn', { callId, agentIds: rows.map((r) => r.agent_id), reason: status });
+    if (!rows.length) return;
+    const agentIds = rows.map((r) => r.agent_id);
+    c.notify('offer.withdrawn', { callId, agentIds, reason: status });
+    for (const id of agentIds) c.then(() => this.drainForAgent(id));
   }
 
-  /** Cuando un agente queda disponible: le ofrece llamadas en cola o sonando que aún no recibió. */
+  /** Un agente quedó libre: le ofrece la llamada en cola más antigua de su perfil. */
   async drainForAgent(agentId: string): Promise<void> {
+    if (!(await this.d.presence.count(agentId))) return;
     const { rows } = await this.d.db.query<{ id: string }>(
       `SELECT c.id FROM calls c JOIN agents a ON a.id = $1
-        WHERE a.status = 'available' AND c.status IN ('queued', 'ringing')
+        WHERE a.status = 'available' AND c.status = 'queued'
           AND c.campaign = ANY(a.campaigns) AND c.product = ANY(a.products)
-          AND NOT EXISTS (SELECT 1 FROM call_offers o WHERE o.call_id = c.id AND o.agent_id = a.id)
+          AND NOT EXISTS (SELECT 1 FROM call_offers o WHERE o.agent_id = a.id AND o.status = 'offered')
+          AND NOT EXISTS (SELECT 1 FROM call_offers o
+                           WHERE o.call_id = c.id AND o.agent_id = a.id AND o.status IN ('rejected', 'accepted'))
         ORDER BY c.received_at
-        LIMIT 20`,
+        LIMIT 10`,
       [agentId],
     );
-    if (!rows.length || !(await this.d.presence.count(agentId))) return;
-    for (const { id } of rows) await this.dispatch(id);
+    for (const { id } of rows) {
+      await this.dispatch(id);
+      const busy = await this.d.db.query(
+        "SELECT 1 FROM call_offers WHERE agent_id = $1 AND status = 'offered' LIMIT 1", [agentId]);
+      if (busy.rowCount) return;
+    }
+  }
+
+  /** Despacha en orden de llegada las llamadas en cola de un perfil mientras haya agentes libres. */
+  private async drainQueue(campaign: string, product: string): Promise<void> {
+    const { rows } = await this.d.db.query<{ id: string }>(
+      `SELECT id FROM calls WHERE status = 'queued' AND campaign = $1 AND product = $2 ORDER BY received_at LIMIT 20`,
+      [campaign, product],
+    );
+    for (const { id } of rows) {
+      await this.dispatch(id);
+      const still = await this.d.db.query("SELECT 1 FROM calls WHERE id = $1 AND status = 'queued'", [id]);
+      if (still.rowCount) return; // no quedan agentes libres para este perfil
+    }
   }
 
   // ---------------------------------------------------------------- acciones del agente
@@ -368,25 +435,37 @@ export class Engine {
         c.notify('claim.result', { callId, agentId, ok: true });
         c.notify('call.updated', { call });
         c.notify('agent.updated', { agent: agentRes.rows[0] });
-        if (losers.length) c.notify('offer.withdrawn', { callId, agentIds: losers, reason: 'taken' });
+        const agent = agentRes.rows[0];
+        // Primero el puente con el proveedor: es lo que espera el prospecto.
+        c.then(async () => {
+          await this.d.provider().bridge(call, { id: agent.id, name: agent.name });
+        });
+        if (losers.length) {
+          c.notify('offer.withdrawn', { callId, agentIds: losers, reason: 'taken' });
+          // Los que perdieron quedan libres: reciben la siguiente llamada en cola.
+          for (const id of losers) c.then(() => this.drainForAgent(id));
+        }
         for (const { call_id } of others.rows) {
           c.notify('offer.withdrawn', { callId: call_id, agentIds: [agentId], reason: 'agent_busy' });
           c.then(() => this.dispatch(call_id));
         }
-        const agent = agentRes.rows[0];
-        c.then(async () => {
-          await this.d.provider().bridge(call, { id: agent.id, name: agent.name });
-        });
         return { ok: true as const, call };
       });
       return result;
     } catch (err) {
-      if (!(err instanceof ClaimRejected)) throw err;
+      let reason: ClaimFailure;
+      if (err instanceof ClaimRejected) reason = err.reason;
+      else if ((err as { code?: string; constraint?: string }).code === '23505'
+        && (err as { constraint?: string }).constraint === 'one_active_call_per_agent') {
+        // Red de seguridad: el mismo agente reclamó dos llamadas a la vez y la base de datos
+        // impidió que tuviera dos activas. No es un error del sistema: el agente ya no está disponible.
+        reason = 'agent_not_available';
+      } else throw err;
       await this.run(async (c) => {
-        await this.logEvent(c, callId, agentId, 'claim.lost', { reason: err.reason });
-        c.notify('claim.result', { callId, agentId, ok: false, reason: err.reason });
+        await this.logEvent(c, callId, agentId, 'claim.lost', { reason });
+        c.notify('claim.result', { callId, agentId, ok: false, reason });
       }).catch((e) => this.d.log.warn({ err: e }, 'could not log claim.lost'));
-      return { ok: false, reason: err.reason };
+      return { ok: false, reason };
     }
   }
 
@@ -415,6 +494,7 @@ export class Engine {
       await this.logEvent(c, callId, agentId, 'offer.rejected');
       c.notify('offer.withdrawn', { callId, agentIds: [agentId], reason: 'cancelled' });
       c.then(() => this.dispatch(callId));
+      c.then(() => this.drainForAgent(agentId));
       return true;
     });
   }
