@@ -147,9 +147,12 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
     });
 
     admin.get('/api/calls', async (req) => {
-      const limit = Math.min(500, Math.max(1, Number((req.query as { limit?: string }).limit ?? 100)));
-      return d.queries.listCalls(limit);
+      const q = req.query as { limit?: string; campaign?: string };
+      const limit = Math.min(1000, Math.max(1, Number(q.limit ?? 100) || 100));
+      return d.queries.listCalls(limit, q.campaign?.slice(0, 100));
     });
+
+    admin.get('/api/integrity', async () => d.queries.integrity());
 
     admin.get('/api/calls/:id', async (req, reply) => {
       const params = parse(idParams, req.params, reply);

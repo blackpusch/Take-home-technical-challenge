@@ -6,6 +6,8 @@ const schema = z.object({
   PORT: z.coerce.number().int().default(3000),
   DATABASE_URL: z.string().default('postgres://ecomfy:ecomfy@localhost:5432/ecomfy'),
   DATABASE_POOL_SIZE: z.coerce.number().int().default(20),
+  /** Despachos simultáneos en segundo plano. Debe ser menor que el pool para no acaparar conexiones. */
+  DISPATCH_CONCURRENCY: z.coerce.number().int().positive().default(8),
   REDIS_URL: z.string().default('redis://localhost:6379/0'),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
 

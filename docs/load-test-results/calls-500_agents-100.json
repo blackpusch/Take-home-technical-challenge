@@ -1,0 +1,65 @@
+{
+  "run": "load-1796047371331",
+  "params": {
+    "calls": 500,
+    "agents": 100,
+    "think": [
+      "200",
+      "1200"
+    ],
+    "net": [
+      "10",
+      "150"
+    ],
+    "holdMs": "2000",
+    "rejectRate": "0.05"
+  },
+  "webhooksAccepted": 500,
+  "burstMs": 2828,
+  "totalMs": 20361,
+  "throughputCallsPerSec": 24.6,
+  "webhookResponseMs": {
+    "n": 500,
+    "p50": 1567,
+    "p95": 2679,
+    "p99": 2757,
+    "max": 2772
+  },
+  "receivedToRingingMs": {
+    "n": 500,
+    "p50": 5998,
+    "p95": 12227,
+    "p99": 12832,
+    "max": 13186
+  },
+  "timeToAssignMs": {
+    "n": 500,
+    "p50": 6761,
+    "p95": 13266,
+    "p99": 14015,
+    "max": 14626
+  },
+  "providerConnectMs": {
+    "n": 500,
+    "p50": 453,
+    "p95": 691,
+    "p99": 747,
+    "max": 796
+  },
+  "notificationDeliveryMs": {
+    "p50": 98.366,
+    "p95": 198.32600000000005
+  },
+  "outcomes": {
+    "completed": 500
+  },
+  "lostRaces": 27,
+  "txRetries": 0,
+  "integrity": {
+    "calls_with_multiple_winners": 0,
+    "winners_without_accepted_offer": 0,
+    "agents_with_multiple_active_calls": 0,
+    "assigned_calls_without_winner": 0,
+    "ok": true
+  }
+}

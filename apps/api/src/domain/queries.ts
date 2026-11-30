@@ -7,7 +7,28 @@ const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
 export class Queries {
   constructor(private db: Db, private presence: Presence, private engineStats: () => { txRetries: number }) {}
 
-  async listCalls(limit = 100) {
+  /**
+   * Verifica las invariantes de la asignación única sobre todo el histórico.
+   * Todas deben ser 0. El panel y el script de carga las muestran.
+   */
+  async integrity() {
+    const { rows } = await this.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM (SELECT call_id FROM call_offers WHERE status = 'accepted'
+                                      GROUP BY call_id HAVING count(*) > 1) d) AS calls_with_multiple_winners,
+         (SELECT count(*)::int FROM calls c WHERE c.winner_agent_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM call_offers o WHERE o.call_id = c.id AND o.agent_id = c.winner_agent_id AND o.status = 'accepted'))
+           AS winners_without_accepted_offer,
+         (SELECT count(*)::int FROM (SELECT winner_agent_id FROM calls WHERE status IN ('assigned', 'connected')
+                                      GROUP BY winner_agent_id HAVING count(*) > 1) d) AS agents_with_multiple_active_calls,
+         (SELECT count(*)::int FROM calls WHERE status IN ('assigned', 'connected', 'completed') AND winner_agent_id IS NULL)
+           AS assigned_calls_without_winner`,
+    );
+    const r = rows[0];
+    return { ...r, ok: Object.values(r).every((v) => v === 0) };
+  }
+
+  async listCalls(limit = 100, campaign?: string) {
     const { rows } = await this.db.query(
       `SELECT c.id, c.provider_call_id, c.from_number, c.campaign, c.product, c.status, c.end_reason,
               c.winner_agent_id, a.name AS winner_name,
@@ -20,9 +41,10 @@ export class Queries {
               EXTRACT(EPOCH FROM (c.received_at - c.provider_created_at)) * 1000 AS webhook_lag_ms,
               (SELECT count(*) FROM call_offers o WHERE o.call_id = c.id)::int AS offers
          FROM calls c LEFT JOIN agents a ON a.id = c.winner_agent_id
+        WHERE ($2::text IS NULL OR c.campaign = $2)
         ORDER BY c.received_at DESC
         LIMIT $1`,
-      [limit],
+      [limit, campaign ?? null],
     );
     return rows.map((r) => ({
       ...r,

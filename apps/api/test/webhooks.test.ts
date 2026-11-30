@@ -19,6 +19,7 @@ describe('webhooks del proveedor', () => {
   });
   afterAll(() => stopApp(ctx));
   beforeEach(async () => {
+    await ctx.app.engine.idle(); // que no quede un despacho de la prueba anterior corriendo
     await ctx.app.db.query('TRUNCATE call_events, call_offers, calls, webhook_events CASCADE');
   });
 

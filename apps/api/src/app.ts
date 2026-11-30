@@ -89,6 +89,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     close: async () => {
       if (sweeper) clearInterval(sweeper);
       provider.stop();
+      await engine.idle(); // termina los despachos en curso antes de cerrar el pool
       await gateway.close();
       await http.close();
       await db.end();

@@ -57,6 +57,36 @@ export class Engine {
 
   /** Reintentos por deadlock o conflicto de serialización (contador expuesto en métricas). */
   txRetries = 0;
+  private inflight = new Set<Promise<unknown>>();
+  private running = 0;
+  private waitingSlots: Array<() => void> = [];
+
+  /**
+   * Ejecuta trabajo en segundo plano con concurrencia limitada (DISPATCH_CONCURRENCY).
+   * Así los despachos no acaparan el pool de conexiones y la recepción de webhooks y los
+   * reclamos de los agentes siempre tienen conexiones libres. Se registra para el apagado ordenado.
+   */
+  private background(work: () => Promise<unknown>, callId: string) {
+    const task = (async () => {
+      if (this.running >= this.d.config.DISPATCH_CONCURRENCY) await new Promise<void>((r) => this.waitingSlots.push(r));
+      this.running++;
+      try {
+        await work();
+      } catch (err) {
+        this.d.log.error({ err, callId }, 'background work failed');
+      } finally {
+        this.running--;
+        this.waitingSlots.shift()?.();
+      }
+    })();
+    const p = task.finally(() => this.inflight.delete(p));
+    this.inflight.add(p);
+  }
+
+  /** Espera a que termine todo el trabajo en segundo plano en curso. */
+  async idle(): Promise<void> {
+    while (this.inflight.size) await Promise.all([...this.inflight]);
+  }
 
   /**
    * Ejecuta `fn` en una transacción. Las notificaciones y tareas de seguimiento solo corren
@@ -171,7 +201,11 @@ export class Engine {
       from: call.from_number, campaign: call.campaign, product: call.product, eventId: e.eventId,
     });
     c.notify('call.updated', { call });
-    c.then(() => this.dispatch(call.id));
+    // El webhook responde apenas la llamada queda guardada; el despacho corre aparte.
+    // Si el proceso muere antes de despachar, sweep() recupera las llamadas que quedaron en 'received'.
+    c.then(async () => {
+      this.background(() => this.dispatch(call.id), call.id);
+    });
     return { status: 'processed', callId: call.id };
   }
 
@@ -247,28 +281,20 @@ export class Engine {
         if (pending.rowCount) return; // sigue sonando en otros agentes
       }
 
-      if (call.status === 'received') {
-        const ahead = await c.tx.query(
-          `SELECT 1 FROM calls WHERE status = 'queued' AND campaign = $1 AND product = $2 AND received_at < $3 LIMIT 1`,
-          [call.campaign, call.product, call.received_at],
-        );
-        if (ahead.rowCount) {
-          await this.enqueue(c, call, 'waiting_in_line');
-          c.then(() => this.drainQueue(call.campaign, call.product));
-          return;
-        }
-      }
+      // Orden de llegada: no hace falta una regla explícita aquí. Una llamada solo queda en cola
+      // cuando no hay agentes libres para su perfil, y cada agente que se libera recibe la más
+      // antigua (drainForAgent ordena por received_at). Una regla FIFO en este punto obligaba a
+      // cada llamada nueva a bloquear la más antigua de la cola: con 500 webhooks simultáneos,
+      // todos peleaban por la misma fila (p50 de respuesta del webhook: 9,8 s).
 
-      // FOR NO KEY UPDATE SKIP LOCKED: si otro despacho simultáneo está tomando a un agente,
-      // este lo salta en vez de esperarlo. Así dos llamadas nunca eligen al mismo agente libre.
+      // 1) Candidatos libres, sin bloquear: disponibles, del perfil, sin otra oferta pendiente
+      //    (una a la vez) y que no rechazaron esta llamada. Luego, solo los conectados.
       const free = await c.tx.query<{ id: string }>(
         `SELECT a.id FROM agents a
           WHERE a.status = 'available' AND $1 = ANY(a.campaigns) AND $2 = ANY(a.products)
             AND NOT EXISTS (SELECT 1 FROM call_offers o WHERE o.agent_id = a.id AND o.status = 'offered')
             AND NOT EXISTS (SELECT 1 FROM call_offers o
-                             WHERE o.call_id = $3 AND o.agent_id = a.id AND o.status IN ('rejected', 'accepted'))
-          ORDER BY a.status_changed_at
-          FOR NO KEY UPDATE OF a SKIP LOCKED`,
+                             WHERE o.call_id = $3 AND o.agent_id = a.id AND o.status IN ('rejected', 'accepted'))`,
         [call.campaign, call.product, call.id],
       );
       const online = await this.d.presence.filterOnline(free.rows.map((r) => r.id));
@@ -277,12 +303,32 @@ export class Engine {
         return;
       }
 
+      // 2) Fan-out adaptativo: cuántos agentes le tocan a esta llamada.
       const waiting = await c.tx.query<{ n: number }>(
         `SELECT count(*)::int AS n FROM calls WHERE status IN ('received', 'queued') AND campaign = $1 AND product = $2`,
         [call.campaign, call.product],
       );
       const competing = Math.max(1, waiting.rows[0]!.n + (call.status === 'ringing' ? 1 : 0));
-      const chosen = online.slice(0, Math.max(1, Math.floor(online.length / competing)));
+      const fanout = Math.max(1, Math.floor(online.length / competing));
+
+      // 3) Se bloquean solo los agentes que se van a usar. SKIP LOCKED: si otro despacho simultáneo
+      //    está tomando a un agente, este lo salta en vez de esperarlo, así dos llamadas no eligen
+      //    al mismo agente libre. (Bloquear a todos los candidatos dejaba a los demás despachos sin
+      //    agentes visibles: con 500 agentes libres, las llamadas tardaban 5 s en sonar.)
+      const locked = await c.tx.query<{ id: string }>(
+        `SELECT a.id FROM agents a
+          WHERE a.id = ANY($1::uuid[]) AND a.status = 'available'
+            AND NOT EXISTS (SELECT 1 FROM call_offers o WHERE o.agent_id = a.id AND o.status = 'offered')
+          ORDER BY a.status_changed_at
+          LIMIT $2
+          FOR NO KEY UPDATE OF a SKIP LOCKED`,
+        [online, fanout],
+      );
+      const chosen = locked.rows.map((r) => r.id);
+      if (!chosen.length) {
+        await this.enqueue(c, call, call.status === 'received' ? 'no_eligible_agents' : 'no_pending_offers');
+        return;
+      }
 
       const inserted = await c.tx.query<{ agent_id: string }>(
         `INSERT INTO call_offers (call_id, agent_id) SELECT $1, unnest($2::uuid[])
@@ -368,19 +414,6 @@ export class Engine {
       const busy = await this.d.db.query(
         "SELECT 1 FROM call_offers WHERE agent_id = $1 AND status = 'offered' LIMIT 1", [agentId]);
       if (busy.rowCount) return;
-    }
-  }
-
-  /** Despacha en orden de llegada las llamadas en cola de un perfil mientras haya agentes libres. */
-  private async drainQueue(campaign: string, product: string): Promise<void> {
-    const { rows } = await this.d.db.query<{ id: string }>(
-      `SELECT id FROM calls WHERE status = 'queued' AND campaign = $1 AND product = $2 ORDER BY received_at LIMIT 20`,
-      [campaign, product],
-    );
-    for (const { id } of rows) {
-      await this.dispatch(id);
-      const still = await this.d.db.query("SELECT 1 FROM calls WHERE id = $1 AND status = 'queued'", [id]);
-      if (still.rowCount) return; // no quedan agentes libres para este perfil
     }
   }
 
@@ -605,6 +638,13 @@ export class Engine {
    * es seguro con varias instancias porque cada cierre es un UPDATE condicional.
    */
   async sweep(): Promise<number> {
+    // Recuperación: llamadas guardadas cuyo despacho no ocurrió (por ejemplo, el proceso se reinició).
+    const orphans = await this.d.db.query<{ id: string }>(
+      `SELECT id FROM calls WHERE status = 'received' AND received_at < clock_timestamp() - interval '2 seconds'
+        ORDER BY received_at LIMIT 50`,
+    );
+    for (const { id } of orphans.rows) await this.dispatch(id);
+
     return this.run(async (c) => {
       let closed = 0;
       const rung = await c.tx.query<CallRow>(

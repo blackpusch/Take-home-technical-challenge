@@ -149,7 +149,10 @@ export async function incomingCall(ctx: TestContext, overrides: Parameters<typeo
   const event = incomingEvent(overrides);
   const res = await ctx.app.engine.ingest(event);
   if (res.status !== 'processed' || !res.callId) throw new Error(`unexpected ingest result ${JSON.stringify(res)}`);
-  return { callId: res.callId, event };
+  const callId = res.callId;
+  // El despacho es asíncrono: esperamos a que la llamada salga de 'received'.
+  await waitUntil(async () => (await callStatus(ctx, callId)) !== 'received', 3_000, 'dispatch');
+  return { callId, event };
 }
 
 /** Envía un webhook HTTP firmado, exactamente como lo haría el proveedor. */

@@ -161,6 +161,20 @@ describe('ciclo de vida de la llamada', () => {
     expect(await getAgentStatus(ctx, ana.id)).toBe('available');
   });
 
+  it('recupera una llamada guardada que no alcanzó a despacharse (por ejemplo, tras un reinicio)', async () => {
+    ctx = await startApp();
+    const ana = await createAgent(ctx, 'Ana');
+    // Simula el caso: el webhook se guardó, pero el proceso murió antes de despachar.
+    const { rows } = await ctx.app.db.query(
+      `INSERT INTO calls (provider, provider_call_id, from_number, campaign, product, status, received_at)
+       VALUES ('simulator', 'SIM-orphan', '+13055550199', 'vida', 'seguro-vida', 'received', clock_timestamp() - interval '3 seconds')
+       RETURNING id`);
+    const callId = rows[0].id;
+    await ctx.app.engine.sweep();
+    await waitForOffer(ana, callId);
+    expect(await callStatus(ctx, callId)).toBe('ringing');
+  });
+
   it('el prospecto que cuelga una llamada conectada la deja completada', async () => {
     ctx = await startApp();
     const ana = await createAgent(ctx, 'Ana');
