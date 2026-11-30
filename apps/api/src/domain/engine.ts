@@ -6,6 +6,9 @@ import type { TelephonyProvider } from '../telephony/provider.js';
 import type { Bus, BusEvents } from './bus.js';
 import type { AgentRow, AgentStatus, CallRow, ClaimFailure, ProviderEvent } from './types.js';
 
+/** Tiempo máximo de una llamada al proveedor que nadie espera (por ejemplo, colgar al prospecto). */
+const PROVIDER_CALL_TIMEOUT_MS = 5_000;
+
 const AGENT_COLUMNS = 'id, name, status, campaigns, products, created_at, status_changed_at';
 
 /** Contexto de una transacción: notificaciones y tareas que se ejecutan solo si la transacción confirma. */
@@ -13,6 +16,7 @@ class TxContext {
   notifications: Array<{ name: keyof BusEvents; payload: unknown }> = [];
   followUps: Array<() => Promise<unknown>> = [];
   spawned: Array<{ work: () => Promise<unknown>; label: string; priority: Priority }> = [];
+  detached: Array<{ work: () => Promise<unknown>; label: string }> = [];
   constructor(public tx: Tx) {}
 
   notify<K extends keyof BusEvents>(name: K, payload: BusEvents[K]) {
@@ -32,6 +36,14 @@ class TxContext {
    */
   spawn(work: () => Promise<unknown>, label: string, priority: Priority = 'urgent') {
     this.spawned.push({ work, label, priority });
+  }
+
+  /**
+   * Llamada al proveedor tras el COMMIT que nadie espera. No usa los turnos de distribución
+   * (no toca la base de datos): un proveedor lento no puede frenar el despacho.
+   */
+  detach(work: () => Promise<unknown>, label: string) {
+    this.detached.push({ work, label });
   }
 }
 
@@ -100,8 +112,25 @@ export class Engine {
         else this.running--;
       }
     })();
+    this.trackInflight(task);
+  }
+
+  private trackInflight(task: Promise<unknown>) {
     const p = task.finally(() => this.inflight.delete(p));
     this.inflight.add(p);
+  }
+
+  /** Trabajo sin límite de concurrencia pero con tiempo máximo; se registra para el apagado ordenado. */
+  private detached(work: () => Promise<unknown>, label: string) {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timed out after ${PROVIDER_CALL_TIMEOUT_MS} ms`)), PROVIDER_CALL_TIMEOUT_MS);
+    });
+    this.trackInflight(
+      Promise.race([work(), timeout])
+        .catch((err) => this.d.log.warn({ err, label }, 'detached work failed'))
+        .finally(() => clearTimeout(timer)),
+    );
   }
 
   /** Espera a que termine todo el trabajo en segundo plano en curso. */
@@ -138,6 +167,7 @@ export class Engine {
     // La distribución se encola antes de esperar las tareas del llamador: si el puente con el
     // proveedor tarda o se cuelga, los agentes que perdieron igual reciben la siguiente llamada.
     for (const { work, label, priority } of ctx.spawned) this.background(work, label, priority);
+    for (const { work, label } of ctx.detached) this.detached(work, label);
     for (const f of ctx.followUps) {
       await f().catch((err) => this.d.log.error({ err }, 'follow-up failed'));
     }
@@ -150,6 +180,16 @@ export class Engine {
       [callId, agentId, type, payload],
     );
     c.notify('event.logged', { callId, agentId, type, payload, at: rows[0]!.at.toISOString() });
+  }
+
+  /**
+   * El sistema cerró la llamada por su cuenta (timbre o cola vencidos, puente fallido o vencido):
+   * hay que pedirle al proveedor que cuelgue, o el prospecto se queda en la línea sin nadie.
+   * Corre tras el COMMIT, fuera de los turnos de distribución y con tiempo máximo:
+   * un proveedor lento o caído no frena el barrido ni el despacho.
+   */
+  private hangupProspect(c: TxContext, call: CallRow) {
+    c.detach(() => this.d.provider().hangup(call), `hangup:${call.id}`);
   }
 
   private async releaseAgent(c: TxContext, agentId: string) {
@@ -282,6 +322,8 @@ export class Engine {
     if (!call) return;
     await this.logEvent(c, callId, call.winner_agent_id, 'call.failed', { reason });
     c.notify('call.updated', { call });
+    // Falló la pierna del agente, pero el prospecto sigue en la línea.
+    this.hangupProspect(c, call);
     if (call.winner_agent_id) await this.releaseAgent(c, call.winner_agent_id);
   }
 
@@ -697,6 +739,7 @@ export class Engine {
         await this.withdrawOffers(c, call.id, 'expired');
         await this.logEvent(c, call.id, null, 'call.no_answer', { reason: 'ring_timeout' });
         c.notify('call.updated', { call });
+        this.hangupProspect(c, call);
         closed++;
       }
       const queued = await c.tx.query<CallRow>(
@@ -706,6 +749,7 @@ export class Engine {
       for (const call of queued.rows) {
         await this.logEvent(c, call.id, null, 'call.no_agents', { reason: 'queue_timeout' });
         c.notify('call.updated', { call });
+        this.hangupProspect(c, call);
         closed++;
       }
       const stuck = await c.tx.query<CallRow>(
@@ -717,6 +761,7 @@ export class Engine {
       for (const call of stuck.rows) {
         await this.logEvent(c, call.id, call.winner_agent_id, 'call.failed', { reason: 'bridge_timeout' });
         c.notify('call.updated', { call });
+        this.hangupProspect(c, call);
         if (call.winner_agent_id) await this.releaseAgent(c, call.winner_agent_id);
         closed++;
       }

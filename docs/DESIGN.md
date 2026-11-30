@@ -75,7 +75,7 @@ El enunciado pide que la llamada suene a la vez en todos los agentes elegibles. 
 
 Dos despachos simultáneos nunca eligen al mismo agente libre: la consulta de candidatos usa `FOR NO KEY UPDATE SKIP LOCKED`, así que un despacho salta a los agentes que otro está tomando, en vez de esperarlo.
 
-Mientras el prospecto siga en línea, la llamada no se descarta. Si nadie tiene la oferta pendiente (todos rechazaron o se desconectaron), vuelve a la cola. A quien la rechazó no se le vuelve a ofrecer; a quien la perdió por estar ocupado, por desconectarse o porque expiró, sí. Solo se cierra por tiempo: `no_answer` si sonó RING_TIMEOUT_MS sin que nadie la tomara, `no_agents` si esperó en cola QUEUE_TIMEOUT_MS desde que entró por primera vez.
+Mientras el prospecto siga en línea, la llamada no se descarta. Si nadie tiene la oferta pendiente (todos rechazaron o se desconectaron), vuelve a la cola. A quien la rechazó no se le vuelve a ofrecer; a quien la perdió por estar ocupado, por desconectarse o porque expiró, sí. Solo se cierra por tiempo: `no_answer` si sonó RING_TIMEOUT_MS sin que nadie la tomara, `no_agents` si esperó en cola QUEUE_TIMEOUT_MS desde que entró por primera vez. Cuando el sistema cierra una llamada por su cuenta (`no_answer`, `no_agents`, o `failed` porque el puente falló o venció BRIDGE_TIMEOUT_MS), le pide al proveedor que cuelgue al prospecto, para que no se quede en la línea sin nadie.
 
 ## Garantía de asignación única
 
