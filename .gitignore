@@ -4,3 +4,4 @@ dist
 *.log
 coverage
 apps/web/dist
+.DS_Store

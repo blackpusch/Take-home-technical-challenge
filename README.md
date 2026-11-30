@@ -34,9 +34,9 @@ docker compose up --build
 - Panel: http://localhost:8080
 - API: http://localhost:3000 (salud en `/health`)
 
-> El `docker-compose.yml` es válido (`docker compose config`), pero no pude construirlo en mi entorno porque no tenía acceso a Docker Hub. La opción B es la que verifiqué de punta a punta.
+> Verificado con Docker Desktop: `docker compose up --build` levanta la API (con `/health` en `{"db":true,"redis":true}`) y el panel en el puerto 8080, y `docker compose run --rm test` pasa la suite completa.
 
-### Opción B: local (verificada)
+### Opción B: local
 
 Requiere Node.js 22, PostgreSQL 16 y Redis 7.
 
@@ -77,7 +77,7 @@ npm test                          # local: requiere PostgreSQL y Redis (paso 1 d
 docker compose run --rm test      # o con Docker, sin instalar nada
 ```
 
-Son 32 pruebas que corren contra PostgreSQL y Redis **reales**, porque lo que hay que demostrar es el comportamiento concurrente de la base de datos. La suite completa tarda unos 15 segundos y pasó 10 de 10 corridas seguidas sin fallos.
+Son 34 pruebas que corren contra PostgreSQL y Redis **reales**, porque lo que hay que demostrar es el comportamiento concurrente de la base de datos. La suite completa tarda entre 15 y 45 segundos según la máquina y pasó 40 de 40 corridas seguidas sin fallos. Ninguna prueba depende de umbrales de tiempo absolutos: con la máquina cargada siguen dando el mismo resultado.
 
 | Escenario del enunciado | Archivo | Qué demuestra |
 | --- | --- | --- |
@@ -123,7 +123,7 @@ apps/api/
   src/telephony/               interfaz del proveedor y proveedor simulado
   src/infra/redis.ts           presencia y deduplicación
   migrations/001_init.sql      esquema, índices únicos de seguridad
-  test/                        32 pruebas de los 6 escenarios
+  test/                        34 pruebas de los 6 escenarios
   scripts/load-test.ts         simulación de 500 llamadas
 apps/web/src/                  panel de monitoreo, consolas de agentes, simulador
 docs/                          diseño, arquitectura, métricas, carga
