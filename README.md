@@ -35,7 +35,7 @@ docker compose up --build
 - Panel: http://localhost:8080
 - API: http://localhost:3000 (salud en `/health`)
 
-> Verificado con Docker Desktop: `docker compose up --build` levanta la API (con `/health` en `{"db":true,"redis":true}`) y el panel en el puerto 8080, y `docker compose run --rm test` pasa la suite completa.
+> Verificado con Docker Desktop: `docker compose up --build` levanta la API (con `/health` en `{"db":true,"redis":true}`) y el panel en el puerto 8080, y `docker compose run --rm test` pasa la suite de la API.
 
 ### Opción B: local
 
@@ -92,11 +92,11 @@ Los permisos del supervisor y del agente se editan en la matriz *Permisos por ro
 ## Pruebas
 
 ```bash
-npm test                          # local: requiere PostgreSQL y Redis (paso 1 de la opción B)
-docker compose run --rm test      # o con Docker, sin instalar nada
+npm test                          # local: pruebas del panel y de la API; requiere PostgreSQL y Redis (paso 1 de la opción B)
+docker compose run --rm test      # con Docker, sin instalar nada: solo las pruebas de la API
 ```
 
-Las pruebas corren contra PostgreSQL y Redis **reales**, porque lo que hay que demostrar es el comportamiento concurrente de la base de datos. La suite completa tarda entre 15 y 45 segundos según la máquina. Ninguna prueba depende de umbrales de tiempo absolutos: con la máquina cargada siguen dando el mismo resultado.
+Las pruebas corren contra PostgreSQL y Redis **reales**, porque lo que hay que demostrar es el comportamiento concurrente de la base de datos. La suite de la API (72 pruebas) tarda entre 1 y 2 minutos según la máquina; la del panel (10 pruebas, sin base de datos) tarda unos segundos y se puede correr sola con `npm test -w apps/web`. Ninguna prueba depende de umbrales de tiempo absolutos: con la máquina cargada siguen dando el mismo resultado.
 
 | Escenario del enunciado | Archivo | Qué demuestra |
 | --- | --- | --- |
@@ -202,7 +202,6 @@ Todas están en [.env.example](.env.example) con su explicación. Las que import
 - **Sin prioridad ni habilidades:** la elegibilidad es campaña más producto, y gana el primero.
 - **Notificaciones sin entrega garantizada** si una instancia muere justo después de confirmar una transacción. El estado en la base es correcto y el panel se resincroniza al reconectar. Más detalle en [ARCHITECTURE.md](docs/ARCHITECTURE.md#limitaciones-de-esta-arquitectura).
 - **Métricas recalculadas por consulta** sobre la última hora; con volumen real convendría tener agregados por minuto.
-- **Docker Compose sin probar en mi entorno** (ver opción A).
 
 ## Para llevarlo a producción
 
