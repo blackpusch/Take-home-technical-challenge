@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import {
-  apiFetch, agentSocket, AGENT_STATUS_LABEL, errorText, fmtClock, fmtMs, ownAgentSocket, REASON_LABEL, STATUS_LABEL,
+  apiFetch, agentSocket, AGENT_STATUS_LABEL, AUTH_CHANGED, errorText, fmtClock, fmtMs, ownAgentSocket, REASON_LABEL, STATUS_LABEL,
   type Agent, type AgentStatus, type Offer,
 } from '../api';
 
@@ -45,6 +45,7 @@ const AgentConsole = forwardRef<ConsoleHandle, { agent?: Agent; own?: boolean; o
           setState('offline');
           // En la consola propia, si el servidor cortó (permisos o sesión), se verifica la sesión y se reconecta.
           if (own && reason === 'io server disconnect' && !cancelled) {
+            window.dispatchEvent(new Event(AUTH_CHANGED)); // los permisos pueden haber cambiado
             void apiFetch('/api/auth/me').then(() => !cancelled && s.connect(), () => undefined);
           }
         });

@@ -76,7 +76,7 @@ function Panel({ auth }: { auth: Auth }) {
         {view === 'users' && auth.can('users:manage') && (
           <Users me={me} canManageAgents={auth.can('agents:manage')} canManageRoles={auth.can('roles:manage')} />
         )}
-        {view === 'account' && <Account me={me} onPasswordChanged={() => void auth.refresh()} />}
+        {view === 'account' && <Account me={me} onPasswordChanged={auth.passwordChanged} />}
       </main>
     </>
   );
@@ -85,7 +85,7 @@ function Panel({ auth }: { auth: Auth }) {
 function App() {
   const auth = useAuth();
   if (auth.loading) return <p className="splash">Cargando…</p>;
-  if (!auth.me) return <Login onLogin={auth.login} expired={auth.expired} />;
+  if (!auth.me) return <Login onLogin={auth.login} notice={auth.notice} />;
   // La clave por usuario reinicia el panel (y sus sockets) al cambiar de sesión.
   return <Panel key={auth.me.user.id} auth={auth} />;
 }

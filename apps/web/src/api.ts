@@ -57,6 +57,8 @@ export class ApiError extends Error {
 
 /** Evento que avisa a la app de que la sesión terminó (vencida, revocada o cerrada en otra pestaña). */
 export const SESSION_EXPIRED = 'ecomfy:session-expired';
+/** Evento que pide volver a leer el usuario y sus permisos (el servidor cortó un socket: quizá cambiaron). */
+export const AUTH_CHANGED = 'ecomfy:auth-changed';
 
 export type CallStatus =
   | 'received' | 'queued' | 'ringing' | 'assigned' | 'connected'
@@ -150,6 +152,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   });
   const body = await res.json().catch(() => ({}));
   if (res.status === 401 && path !== '/api/auth/login') window.dispatchEvent(new Event(SESSION_EXPIRED));
+  if (res.status === 429) throw new ApiError('too_many_requests', 429);
   if (!res.ok) throw new ApiError(body.error ?? `HTTP ${res.status}`, res.status);
   return body as T;
 }
@@ -213,6 +216,11 @@ export const AUTH_ERROR_LABEL: Record<string, string> = {
   forbidden: 'No tienes permiso para esto.',
   agent_has_user: 'Este agente tiene usuario propio: atiende desde su cuenta en "Mi consola".',
   use_change_password: 'Tu propia contraseña se cambia en Mi cuenta, con la actual.',
+  role_not_found: 'Ese rol no existe.',
+  user_not_found: 'El usuario no existe.',
+  not_a_user: 'Esta acción es solo para usuarios con sesión.',
+  unauthorized: 'Tu sesión terminó. Vuelve a entrar.',
+  too_many_requests: 'Demasiados intentos. Espera un minuto y vuelve a intentar.',
   invalid_request: 'Revisa los datos: falta algo o tiene un formato inválido.',
 };
 

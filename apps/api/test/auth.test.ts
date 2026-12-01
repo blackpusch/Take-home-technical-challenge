@@ -112,6 +112,18 @@ describe('autenticación y permisos', () => {
     expect((await claim.json()).call.winner_agent_id).toBe(agent.id);
   });
 
+  it('crear un usuario con agente nuevo es atómico: si el usuario falla, no queda el agente suelto', async () => {
+    ctx = await startApp();
+    const body = (email: string) => ({ email, name: 'Rita', password: 'clave-segura-1', role: 'agent', newAgent: { campaigns: ['vida'], products: ['seguro-vida'] } });
+    const ok = await api('/api/users', { method: 'POST', apiKey: true, body: body('rita@ecomfy.local') });
+    expect(ok.status).toBe(201);
+    expect((await ok.json()).agent_name).toBe('Rita');
+    const dup = await api('/api/users', { method: 'POST', apiKey: true, body: body('RITA@ecomfy.local') });
+    expect((await dup.json()).error).toBe('email_taken');
+    const { rows } = await ctx.app.db.query("SELECT count(*)::int AS n FROM agents WHERE name = 'Rita'");
+    expect(rows[0].n).toBe(1);
+  });
+
   it('un usuario agente necesita un agente vinculado', async () => {
     ctx = await startApp();
     const res = await api('/api/users', { method: 'POST', apiKey: true, body: { email: 'x@ecomfy.local', name: 'X', password: 'clave-segura-1', role: 'agent' } });

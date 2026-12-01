@@ -71,6 +71,7 @@ const createUserSchema = z.object({
   password,
   role: z.string().min(1).max(50),
   agentId: z.string().uuid().nullable().optional(),
+  newAgent: z.object({ campaigns: tags.min(1), products: tags.min(1) }).optional(),
 });
 const updateUserSchema = z.object({
   email: email.optional(),
@@ -327,6 +328,7 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
     users.post('/api/users', guard('users:manage'), async (req, reply) => {
       const body = parse(createUserSchema, req.body, reply);
       if (!body) return;
+      if (body.newAgent && !can(req.principal, 'agents:manage')) return reply.code(403).send({ error: 'forbidden' });
       try {
         return reply.code(201).send(await d.auth.createUser(req.principal!, body));
       } catch (err) {

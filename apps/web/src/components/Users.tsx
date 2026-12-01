@@ -27,6 +27,7 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
   const [form, setForm] = useState<UserForm>(EMPTY);
   const [editing, setEditing] = useState<string | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [savingRole, setSavingRole] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     const [u, a, r] = await Promise.all([
@@ -53,18 +54,14 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
     e.preventDefault();
     setMessage(null);
     try {
-      let agentId: string | null = null;
-      if (form.agent === 'new') {
-        // El usuario agente necesita su agente: se crea con el mismo nombre.
-        const { agent } = await apiFetch<{ agent: Agent }>('/api/agents', {
-          method: 'POST',
-          body: JSON.stringify({ name: form.name, campaigns: splitTags(form.campaigns), products: splitTags(form.products) }),
-        });
-        agentId = agent.id;
-      } else if (form.agent) agentId = form.agent;
+      // El agente nuevo se crea junto con el usuario, en una sola transacción del backend:
+      // si el usuario falla (correo repetido, por ejemplo), no queda un agente suelto.
+      const agentFields = form.agent === 'new'
+        ? { newAgent: { campaigns: splitTags(form.campaigns), products: splitTags(form.products) } }
+        : { agentId: form.agent || null };
       await apiFetch('/api/users', {
         method: 'POST',
-        body: JSON.stringify({ name: form.name, email: form.email, password: form.password, role: form.role, agentId }),
+        body: JSON.stringify({ name: form.name, email: form.email, password: form.password, role: form.role, ...agentFields }),
       });
       setMessage({ ok: true, text: `Usuario ${form.email} creado. Ya puede entrar con su correo y contraseña.` });
       setForm({ ...EMPTY, agent: canManageAgents ? 'new' : '' });
@@ -89,12 +86,22 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
   const toggleRolePermission = async (role: RoleRow, perm: Permission) => {
     const next = role.permissions.includes(perm) ? role.permissions.filter((p) => p !== perm) : [...role.permissions, perm];
     setMessage(null);
+    // La matriz queda bloqueada hasta recargar: dos clics rápidos no se pisan con una lista vieja.
+    setSavingRole(role.key);
     try {
       await apiFetch(`/api/roles/${role.key}/permissions`, { method: 'PUT', body: JSON.stringify({ permissions: next }) });
       await load();
     } catch (err) {
       setMessage({ ok: false, text: errorText(err) });
+    } finally {
+      setSavingRole(null);
     }
+  };
+
+  /** Al cambiar el rol, el agente vinculado pasa a un valor que el selector realmente muestra. */
+  const changeRole = (role: string) => {
+    const agent = role === 'agent' ? (canManageAgents ? 'new' : freeAgents[0]?.id ?? '') : '';
+    setForm({ ...form, role, agent });
   };
 
   const needsAgent = form.role === 'agent';
@@ -138,7 +145,7 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
             <input type="password" autoComplete="new-password" minLength={8} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required />
           </label>
           <label>Rol
-            <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
+            <select value={form.role} onChange={(e) => changeRole(e.target.value)}>
               {assignable.map((r) => <option key={r.key} value={r.key}>{r.label}</option>)}
             </select>
           </label>
@@ -186,7 +193,7 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
                         type="checkbox"
                         aria-label={`${p.label}: ${r.label}`}
                         checked={r.permissions.includes(p.key)}
-                        disabled={!canManageRoles || r.locked || p.adminOnly}
+                        disabled={!canManageRoles || r.locked || p.adminOnly || savingRole !== null}
                         onChange={() => void toggleRolePermission(r, p.key)}
                       />
                     </td>

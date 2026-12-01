@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  apiFetch, monitorSocket, type Agent, type Call, type Integrity, type LoggedEvent, type Metrics,
+  apiFetch, AUTH_CHANGED, monitorSocket, type Agent, type Call, type Integrity, type LoggedEvent, type Metrics,
 } from './api';
 
 /**
@@ -76,6 +76,7 @@ export function useMonitor(access: { monitor: boolean; agents: boolean }) {
       // El servidor cortó el socket: permisos cambiados o sesión revocada. Si la sesión sigue
       // válida se reconecta (y se vuelve a autorizar); si no, apiFetch avisa y se vuelve al login.
       if (reason === 'io server disconnect') {
+        window.dispatchEvent(new Event(AUTH_CHANGED)); // los permisos pueden haber cambiado
         void apiFetch('/api/auth/me').then(() => alive && socket.connect(), () => undefined);
       }
     });

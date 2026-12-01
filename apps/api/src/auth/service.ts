@@ -1,4 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { AGENT_COLUMNS, hashToken as hashAgentToken } from '../domain/agents.js';
+import type { AgentRow } from '../domain/types.js';
 import { withTx, type Db } from '../db/pool.js';
 import type { Bus } from '../domain/bus.js';
 import { DUMMY_HASH, hashPassword, verifyPassword } from './passwords.js';
@@ -40,6 +42,8 @@ export interface UserInput {
   role?: string;
   /** null desvincula; undefined no cambia. */
   agentId?: string | null;
+  /** Crea un agente nuevo con el nombre del usuario y lo vincula, en la misma transacción. */
+  newAgent?: { campaigns: string[]; products: string[] };
   active?: boolean;
 }
 
@@ -163,14 +167,30 @@ export class AuthService {
   async createUser(actor: Principal, input: Required<Pick<UserInput, 'email' | 'name' | 'password' | 'role'>> & UserInput): Promise<UserRow> {
     await this.assertRoleExists(input.role);
     this.assertCanAssignRole(actor, input.role);
-    if (input.role === 'agent' && !input.agentId) throw new AuthError('agent_required', 400);
+    if (input.newAgent && input.agentId) throw new AuthError('invalid_request', 400);
+    if (input.role === 'agent' && !input.agentId && !input.newAgent) throw new AuthError('agent_required', 400);
+    const passwordHash = await hashPassword(input.password);
     try {
-      const { rows } = await this.db.query<{ id: string }>(
-        `INSERT INTO users (email, name, password_hash, role, agent_id) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
-        [input.email, input.name, await hashPassword(input.password), input.role, input.agentId ?? null]);
-      return (await this.getUser(rows[0]!.id))!;
+      // Una sola transacción: si el usuario no se puede crear (correo repetido, por ejemplo),
+      // tampoco queda creado el agente nuevo.
+      const { userId, agent } = await withTx(this.db, async (tx) => {
+        let agent: AgentRow | undefined;
+        if (input.newAgent) {
+          // El agente lo atiende su usuario con su sesión: su token nunca se entrega.
+          const r = await tx.query<AgentRow>(
+            `INSERT INTO agents (name, campaigns, products, token_hash) VALUES ($1, $2, $3, $4) RETURNING ${AGENT_COLUMNS}`,
+            [input.name, input.newAgent.campaigns, input.newAgent.products, hashAgentToken(randomBytes(24).toString('base64url'))]);
+          agent = r.rows[0]!;
+        }
+        const { rows } = await tx.query<{ id: string }>(
+          `INSERT INTO users (email, name, password_hash, role, agent_id) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+          [input.email, input.name, passwordHash, input.role, agent?.id ?? input.agentId ?? null]);
+        return { userId: rows[0]!.id, agent };
+      });
+      if (agent) this.bus.emit('agent.updated', { agent });
+      return (await this.getUser(userId))!;
     } catch (err) {
-      throw this.translateUniqueViolation(err);
+      throw err instanceof AuthError ? err : this.translateUniqueViolation(err);
     }
   }
 

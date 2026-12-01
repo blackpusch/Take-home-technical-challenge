@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { errorText } from '../api';
 
-export function Login({ onLogin, expired }: { onLogin: (email: string, password: string) => Promise<void>; expired: boolean }) {
+export function Login({ onLogin, notice }: { onLogin: (email: string, password: string) => Promise<void>; notice: string | null }) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -14,8 +14,7 @@ export function Login({ onLogin, expired }: { onLogin: (email: string, password:
     try {
       await onLogin(email, password);
     } catch (err) {
-      const text = errorText(err);
-      setError(text.startsWith('HTTP 429') ? 'Demasiados intentos. Espera un minuto y vuelve a intentar.' : text);
+      setError(errorText(err));
     } finally {
       setBusy(false);
     }
@@ -32,7 +31,7 @@ export function Login({ onLogin, expired }: { onLogin: (email: string, password:
           </div>
         </div>
         <h1>Iniciar sesión</h1>
-        {expired && <p className="feedback feedback-bad" role="status">Tu sesión terminó. Vuelve a entrar.</p>}
+        {notice && <p className="feedback feedback-bad" role="status">{notice}</p>}
         <label>Correo
           <input type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
         </label>
