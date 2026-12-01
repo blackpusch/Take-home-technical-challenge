@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "npm run dev -w apps/api & npm run dev -w apps/web",
     "migrate": "npm run migrate -w apps/api",
-    "test": "npm test -w apps/api",
+    "test": "npm test -w apps/web && npm test -w apps/api",
     "load-test": "npm run load-test -w apps/api",
     "build": "npm run build -w apps/api && npm run build -w apps/web"
   }

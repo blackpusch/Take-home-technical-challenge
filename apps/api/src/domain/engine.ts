@@ -23,7 +23,7 @@ class TxContext {
   }
 
   /** Tarea que el llamador espera tras el COMMIT (por ejemplo, pedir el puente al proveedor). */
-  then(fn: () => Promise<unknown>) {
+  afterCommit(fn: () => Promise<unknown>) {
     this.followUps.push(fn);
   }
 
@@ -179,11 +179,11 @@ export class Engine {
   }
 
   private async logEvent(c: TxContext, callId: string | null, agentId: string | null, type: string, payload: Record<string, unknown> = {}) {
-    const { rows } = await c.tx.query<{ at: Date }>(
-      'INSERT INTO call_events (call_id, agent_id, type, payload) VALUES ($1, $2, $3, $4) RETURNING at',
+    const { rows } = await c.tx.query<{ id: number; at: Date }>(
+      'INSERT INTO call_events (call_id, agent_id, type, payload) VALUES ($1, $2, $3, $4) RETURNING id, at',
       [callId, agentId, type, payload],
     );
-    c.notify('event.logged', { callId, agentId, type, payload, at: rows[0]!.at.toISOString() });
+    c.notify('event.logged', { id: Number(rows[0]!.id), callId, agentId, type, payload, at: rows[0]!.at.toISOString() });
   }
 
   /**
@@ -443,11 +443,13 @@ export class Engine {
 
   /** Un solo INSERT para todos los eventos de oferta (evita una ida y vuelta por agente). */
   private async logOfferEvents(c: TxContext, callId: string, agentIds: string[], type: string) {
-    const { rows } = await c.tx.query<{ agent_id: string; at: Date }>(
-      `INSERT INTO call_events (call_id, agent_id, type) SELECT $1, unnest($2::uuid[]), $3 RETURNING agent_id, at`,
+    const { rows } = await c.tx.query<{ id: number; agent_id: string; at: Date }>(
+      `INSERT INTO call_events (call_id, agent_id, type) SELECT $1, unnest($2::uuid[]), $3 RETURNING id, agent_id, at`,
       [callId, agentIds, type],
     );
-    for (const r of rows) c.notify('event.logged', { callId, agentId: r.agent_id, type, payload: {}, at: r.at.toISOString() });
+    for (const r of rows) {
+      c.notify('event.logged', { id: Number(r.id), callId, agentId: r.agent_id, type, payload: {}, at: r.at.toISOString() });
+    }
   }
 
   /** Retira las ofertas pendientes de una llamada; los agentes quedan libres para otras llamadas. */
@@ -536,7 +538,7 @@ export class Engine {
         c.notify('agent.updated', { agent: agentRes.rows[0] });
         const agent = agentRes.rows[0];
         // Primero el puente con el proveedor: es lo que espera el prospecto.
-        c.then(async () => {
+        c.afterCommit(async () => {
           await this.d.provider().bridge(call, { id: agent.id, name: agent.name });
         });
         if (losers.length) {

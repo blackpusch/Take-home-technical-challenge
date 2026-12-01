@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { clearSessionCookie, readCookie, SESSION_COOKIE, sessionCookie } from '../auth/cookies.js';
@@ -37,6 +37,8 @@ const createAgentSchema = z.object({
   products: tags.min(1),
   status: z.enum(AGENT_STATUSES).optional(),
 });
+const sampleParams = z.object({ key: z.string().regex(/^[0-9a-f]{32}$/) });
+const sampleAgentSchema = createAgentSchema.omit({ status: true });
 const updateAgentSchema = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   campaigns: tags.optional(),
@@ -85,7 +87,7 @@ const changePasswordSchema = z.object({ current: z.string().min(1).max(200), nex
 const rolePermissionsSchema = z.object({ permissions: z.array(z.string().refine(isPermission, 'unknown permission')).max(50) });
 
 function randomPhone() {
-  return '+1' + String(2000000000 + Math.floor(Math.random() * 7999999999)).slice(0, 10);
+  return '+1' + String(randomInt(2_000_000_000, 10_000_000_000));
 }
 
 export async function registerRoutes(app: FastifyInstance, d: Deps) {
@@ -194,6 +196,18 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
       return reply.code(201).send({ agent: (await d.agents.get(agent.id)) ?? agent, token });
     });
 
+    admin.put('/api/agents/samples/:key', guard('agents:manage'), async (req, reply) => {
+      const params = parse(sampleParams, req.params, reply);
+      if (!params) return;
+      const body = parse(sampleAgentSchema, req.body, reply);
+      if (!body) return;
+      const principal = req.principal!;
+      const owner = principal.kind === 'user' ? principal.user.id : 'system';
+      const result = await d.agents.createSample(owner, params.key, body);
+      if (!result) return reply.code(409).send({ error: 'sample_request_conflict' });
+      return reply.code(result.created ? 201 : 200).send({ id: result.id });
+    });
+
     admin.patch('/api/agents/:id', guard('agents:manage'), async (req, reply) => {
       const params = parse(idParams, req.params, reply);
       const body = params && parse(updateAgentSchema, req.body, reply);
@@ -221,9 +235,19 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
     });
 
     admin.get('/api/calls', guard('monitor:view'), async (req) => {
-      const q = req.query as { limit?: string; campaign?: string };
+      const q = req.query as { limit?: string; offset?: string; campaign?: string; status?: string; includeTotal?: string; includeTotals?: string };
       const limit = Math.min(1000, Math.max(1, Number(q.limit ?? 100) || 100));
-      return d.queries.listCalls(limit, q.campaign?.slice(0, 100));
+      const offsetRaw = Number(q.offset ?? 0);
+      const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0;
+      const status = q.status === 'active' || q.status === 'ended' ? q.status : 'all';
+      const campaign = q.campaign?.slice(0, 100);
+      if (q.includeTotals === '1') return d.queries.callsPage(Math.floor(limit), campaign, status, offset);
+      const items = await d.queries.listCalls(limit, campaign, { status, offset });
+      if (q.includeTotal === '1' || q.includeTotal === 'true') {
+        const total = await d.queries.countCalls(campaign, status);
+        return { items, total, limit, offset };
+      }
+      return items;
     });
 
     admin.get('/api/integrity', guard('monitor:view'), async () => d.queries.integrity());
@@ -304,7 +328,11 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
 
   app.get('/api/auth/me', guard(), async (req) => {
     const p = req.principal!;
-    return { user: p.kind === 'user' ? p.user : null, system: p.kind === 'system', permissions: [...p.permissions].sort() };
+    return {
+      user: p.kind === 'user' ? p.user : null,
+      system: p.kind === 'system',
+      permissions: [...p.permissions].sort((a, b) => a.localeCompare(b)),
+    };
   });
 
   app.post('/api/auth/password', guard(), async (req, reply) => {

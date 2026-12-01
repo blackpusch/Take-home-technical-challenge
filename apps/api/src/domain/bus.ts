@@ -18,7 +18,7 @@ export interface BusEvents {
   'session.revoked': { sessionId: string };
   /** Cambiaron los permisos de un rol: los sockets de ese rol se vuelven a autorizar. */
   'role.updated': { role: string };
-  'event.logged': { callId: string | null; agentId: string | null; type: string; payload: Record<string, unknown>; at: string };
+  'event.logged': { id?: number; callId: string | null; agentId: string | null; type: string; payload: Record<string, unknown>; at: string };
 }
 
 export class Bus {

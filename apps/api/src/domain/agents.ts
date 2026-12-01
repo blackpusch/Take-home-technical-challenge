@@ -28,6 +28,29 @@ export class AgentService {
     return { agent: rows[0]!, token };
   }
 
+  /** Un reintento del mismo ejemplo conserva el agente, incluso si la primera respuesta se perdió. */
+  async createSample(owner: string, key: string, input: { name: string; campaigns: string[]; products: string[] }) {
+    const campaigns = dedupe(input.campaigns);
+    const products = dedupe(input.products);
+    const payload = JSON.stringify({ name: input.name, campaigns, products });
+    const { rows } = await this.db.query<AgentRow>(
+      `INSERT INTO agents (name, campaigns, products, token_hash, sample_owner, sample_key, sample_payload)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (sample_owner, sample_key) DO NOTHING RETURNING ${AGENT_COLUMNS}`,
+      [input.name, campaigns, products, hashToken(newToken()), owner, key, payload],
+    );
+    const agent = rows[0];
+    if (agent) {
+      this.bus.emit('agent.updated', { agent });
+      return { id: agent.id, created: true };
+    }
+    const existing = await this.db.query<{ id: string }>(
+      'SELECT id FROM agents WHERE sample_owner = $1 AND sample_key = $2 AND sample_payload = $3::jsonb',
+      [owner, key, payload],
+    );
+    return existing.rows[0] ? { id: existing.rows[0].id, created: false } : null;
+  }
+
   async update(id: string, input: { name?: string; campaigns?: string[]; products?: string[] }): Promise<AgentRow | null> {
     const { rows } = await this.db.query<AgentRow>(
       `UPDATE agents SET name = COALESCE($2, name), campaigns = COALESCE($3, campaigns), products = COALESCE($4, products)

@@ -1,4 +1,4 @@
-import type { Db } from '../db/pool.js';
+import { withTx, type Tx, type Db } from '../db/pool.js';
 import type { Presence } from '../infra/redis.js';
 
 const num = (v: unknown) => (v === null || v === undefined ? null : Number(v));
@@ -28,8 +28,10 @@ export class Queries {
     return { ...r, ok: Object.values(r).every((v) => v === 0) };
   }
 
-  async listCalls(limit = 100, campaign?: string) {
-    const { rows } = await this.db.query(
+  async listCalls(limit = 100, campaign?: string, opts: { status?: 'active' | 'ended' | 'all'; offset?: number } = {}, db: Db | Tx = this.db) {
+    const statusFilter = opts.status ?? 'all';
+    const offset = Math.max(0, opts.offset ?? 0);
+    const { rows } = await db.query(
       `SELECT c.id, c.provider_call_id, c.from_number, c.campaign, c.product, c.status, c.end_reason,
               c.winner_agent_id, a.name AS winner_name,
               c.received_at, c.ringing_at, c.assigned_at, c.connected_at, c.ended_at,
@@ -42,9 +44,14 @@ export class Queries {
               (SELECT count(*) FROM call_offers o WHERE o.call_id = c.id)::int AS offers
          FROM calls c LEFT JOIN agents a ON a.id = c.winner_agent_id
         WHERE ($2::text IS NULL OR c.campaign = $2)
-        ORDER BY c.received_at DESC
-        LIMIT $1`,
-      [limit, campaign ?? null],
+          AND (
+            $3::text = 'all'
+            OR ($3::text = 'active' AND c.status IN ('received', 'queued', 'ringing', 'assigned', 'connected'))
+            OR ($3::text = 'ended' AND c.status NOT IN ('received', 'queued', 'ringing', 'assigned', 'connected'))
+          )
+        ORDER BY c.received_at DESC, c.id DESC
+        LIMIT $1 OFFSET $4`,
+      [limit, campaign ?? null, statusFilter, offset],
     );
     return rows.map((r) => ({
       ...r,
@@ -53,6 +60,40 @@ export class Queries {
       provider_connect_ms: num(r.provider_connect_ms),
       webhook_lag_ms: num(r.webhook_lag_ms),
     }));
+  }
+
+  /** Las filas, la posición y los tres contadores describen la misma instantánea. */
+  async callsPage(limit: number, campaign: string | undefined, status: 'active' | 'ended' | 'all', offset: number) {
+    return withTx(this.db, async (tx) => {
+      await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+      const { rows } = await tx.query<{ active: number; all: number }>(
+        `SELECT count(*)::int AS "all",
+                (count(*) FILTER (WHERE status IN ('received','queued','ringing','assigned','connected')))::int AS active
+           FROM calls WHERE ($1::text IS NULL OR campaign = $1)`, [campaign ?? null],
+      );
+      const { active, all } = rows[0]!;
+      const totals = { active, ended: all - active, all };
+      const total = totals[status];
+      const lastOffset = Math.max(0, Math.ceil(total / limit) - 1) * limit;
+      const position = Math.min(offset, lastOffset);
+      const items = await this.listCalls(limit, campaign, { status, offset: position }, tx);
+      return { items, total, totals, offset: position, limit };
+    });
+  }
+
+  async countCalls(campaign?: string, status: 'active' | 'ended' | 'all' = 'all'): Promise<number> {
+    const { rows } = await this.db.query<{ total: number }>(
+      `SELECT count(*)::int AS total
+         FROM calls c
+        WHERE ($1::text IS NULL OR c.campaign = $1)
+          AND (
+            $2::text = 'all'
+            OR ($2::text = 'active' AND c.status IN ('received', 'queued', 'ringing', 'assigned', 'connected'))
+            OR ($2::text = 'ended' AND c.status NOT IN ('received', 'queued', 'ringing', 'assigned', 'connected'))
+          )`,
+      [campaign ?? null, status],
+    );
+    return rows[0]?.total ?? 0;
   }
 
   async getCall(id: string) {

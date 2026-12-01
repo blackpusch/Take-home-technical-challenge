@@ -188,12 +188,28 @@ export class Gateway {
       const res = await this.d.engine.claim(callId, agentId);
       return res.ok ? { ok: true, call: offerView(res.call) } : res;
     }));
-    socket.on('call.reject', (payload: unknown, ack: Ack) => this.handle(payload, ack, callIdSchema, async ({ callId }) =>
-      ({ ok: await this.d.engine.reject(callId, agentId) })));
-    socket.on('call.hangup', (payload: unknown, ack: Ack) => this.handle(payload, ack, callIdSchema, async ({ callId }) =>
-      ({ ok: await this.d.engine.agentHangup(callId, agentId) })));
+    socket.on('call.reject', (payload: unknown, ack: Ack) => this.handle(payload, ack, callIdSchema, async ({ callId }) => {
+      const ok = await this.d.engine.reject(callId, agentId);
+      return ok ? { ok: true } : { ok: false, reason: 'not_offered' };
+    }));
+    socket.on('call.hangup', (payload: unknown, ack: Ack) => this.handle(payload, ack, callIdSchema, async ({ callId }) => {
+      const ok = await this.d.engine.agentHangup(callId, agentId);
+      return ok ? { ok: true } : { ok: false, reason: 'not_your_active_call' };
+    }));
     socket.on('agent.status', (payload: unknown, ack: Ack) => this.handle(payload, ack, statusSchema, async ({ status }) =>
       this.d.engine.setAgentStatus(agentId, status)));
+    socket.on('agent.sync', (_payload: unknown, ack: Ack) => {
+      const reply = typeof ack === 'function' ? ack : () => undefined;
+      this.track(
+        this.agentSnapshot(agentId).then(
+          (snap) => reply({ ok: true, ...snap }),
+          (err) => {
+            this.d.log.error({ err }, 'agent.sync failed');
+            reply({ ok: false, reason: 'internal_error' });
+          },
+        ),
+      );
+    });
 
     socket.on('disconnect', () => this.track(this.onDisconnect(agentId, socket.id)));
   }

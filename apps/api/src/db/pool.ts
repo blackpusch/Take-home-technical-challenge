@@ -32,7 +32,7 @@ const migrationsDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)),
 export async function migrate(db: Db): Promise<string[]> {
   await db.query(`CREATE TABLE IF NOT EXISTS schema_migrations (
     name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`);
-  const files = (await readdir(migrationsDir)).filter((f) => f.endsWith('.sql')).sort();
+  const files = (await readdir(migrationsDir)).filter((f) => f.endsWith('.sql')).sort((a, b) => a.localeCompare(b));
   const applied: string[] = [];
   for (const file of files) {
     const { rowCount } = await db.query('SELECT 1 FROM schema_migrations WHERE name = $1', [file]);
