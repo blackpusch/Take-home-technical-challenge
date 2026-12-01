@@ -59,7 +59,7 @@ Los números de la tabla son anteriores a las correcciones de la rama `fix/revie
 
 La primera versión del motor no aguantaba esta carga. Cada problema que apareció está documentado en el historial de commits:
 
-1. **Cada agente recibía todas las llamadas.** Con 100 llamadas y 20 agentes eran 2.000 ofertas, y cada reclamo cancelaba decenas de ellas. Las 30 conexiones del pool quedaron esperando bloqueos. Se pasó a una oferta a la vez por agente, con fan-out adaptativo.
+1. **Cada agente recibía todas las llamadas.** Con 100 llamadas y 20 agentes eran 2.000 ofertas, y cada reclamo cancelaba decenas de ellas. Todas las conexiones del pool quedaron esperando bloqueos. Se pasó a una oferta a la vez por agente, con fan-out adaptativo.
 2. **Las llamadas vivas se cerraban cuando todos los agentes estaban ocupados.** Se cambió para que vuelvan a la cola.
 3. **Cada webhook nuevo bloqueaba la llamada más antigua de la cola** por una regla de orden de llegada explícita. El webhook tardaba 9,8 s (p50). La regla se eliminó porque el orden ya lo garantiza el reparto a agentes libres.
 4. **`SKIP LOCKED` bloqueaba a todos los candidatos.** Con 500 agentes libres, los demás despachos no veían a nadie y las llamadas tardaban 5,1 s en sonar. Ahora solo se bloquea a los elegidos, y bajó a 1,6–2,9 s.

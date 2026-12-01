@@ -95,7 +95,7 @@ El webhook responde apenas guarda la llamada, como espera cualquier proveedor. E
 | Evento de una llamada que aún no existe (llegó antes que `call.incoming`) | 503 con `Retry-After: 1` y un aviso en el log; no se registra, así el reintento del proveedor se procesa cuando la llamada ya existe |
 | Webhook duplicado (mismo evento o misma llamada) | 200 con `status: duplicate`, para que el proveedor deje de reintentar |
 | Falla al procesar un webhook | Si la transacción falla, se revierte y el webhook responde 500. Como el evento no quedó registrado, el reintento del proveedor lo procesa normalmente. |
-| Deadlock o conflicto de serialización en PostgreSQL | Reintento automático, hasta 5 veces, con espera aleatoria; queda contado en las métricas |
+| Deadlock o conflicto de serialización en PostgreSQL | Reintento automático, hasta 5 intentos en total, con espera aleatoria; queda contado en las métricas |
 | Agente se desconecta con una oferta pendiente | La oferta pasa a `lost` al instante; la llamada sigue sonando en otros o vuelve a la cola |
 | Agente se desconecta en llamada | La llamada sigue (el audio no pasa por el WebSocket); al reconectarse recibe `agent.sync` con su llamada |
 | Instancia del backend muere | Los latidos de sus sockets dejan de renovarse y la presencia expira sola en Redis; las llamadas sin despachar las recupera el barrido de otra instancia |

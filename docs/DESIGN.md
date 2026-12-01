@@ -50,7 +50,7 @@ Cada transición es un `UPDATE ... WHERE status IN (<estados de origen permitido
 | ¿Qué pasa con el estado del agente que gana? | Pasa a `busy` en la misma transacción en la que gana. Sus demás ofertas pendientes se cancelan en esa transacción. | — |
 | ¿Cuándo vuelve a estar disponible? | Cuando la llamada termina (`completed`, `abandoned` o `failed`) vuelve directo a `available` y recibe la llamada más antigua de la cola, si hay. No hay tiempo de post-llamada (mejora futura). Mientras está en llamada no puede cambiar su estado a mano. | — |
 | ¿Cómo termina una llamada? | Cuelga el agente (`POST /api/calls/:id/hangup` o desde la consola) o cuelga el prospecto (webhook `call.hangup`). Ambos llevan a `completed`. | — |
-| ¿Qué pasa si el prospecto cuelga mientras suena? | La llamada pasa a `abandoned`, todas las ofertas se cancelan y los agentes reciben `call.cancelled`. Si un agente intenta aceptarla después, recibe `call_not_ringing`. | — |
+| ¿Qué pasa si el prospecto cuelga mientras suena? | La llamada pasa a `abandoned`, todas las ofertas se cancelan y los agentes reciben `call.withdrawn`. Si un agente intenta aceptarla después, recibe `call_not_ringing`. | — |
 | ¿Qué pasa si no hay agentes elegibles? | La llamada entra en cola. Cuando un agente elegible queda disponible, empieza a sonar. Si en 60 segundos no aparece nadie, termina en `no_agents`; en producción se desviaría a buzón o a una tarea de callback. | `QUEUE_TIMEOUT_MS=60000` |
 
 ## Elegibilidad
@@ -69,7 +69,7 @@ La cuarta condición evita hacer sonar la llamada en un agente que figura como d
 
 El enunciado pide que la llamada suene a la vez en todos los agentes elegibles. Eso se cumple siempre que haya más agentes libres que llamadas esperando. Para la alta concurrencia hacen falta tres reglas más:
 
-1. **Una oferta a la vez por agente.** Un teléfono no puede sonar con 50 llamadas a la vez. Además, si cada agente recibe todas las llamadas, cada reclamo tiene que cancelar decenas de ofertas y la base de datos se llena de esperas por bloqueos. La primera versión del motor lo hacía así, y la prueba de 100 llamadas con 20 agentes lo demostró: las 30 conexiones quedaron esperando bloqueos.
+1. **Una oferta a la vez por agente.** Un teléfono no puede sonar con 50 llamadas a la vez. Además, si cada agente recibe todas las llamadas, cada reclamo tiene que cancelar decenas de ofertas y la base de datos se llena de esperas por bloqueos. La primera versión del motor lo hacía así, y la prueba de 100 llamadas con 20 agentes lo demostró: todas las conexiones del pool quedaron esperando bloqueos.
 2. **Fan-out adaptativo.** Cada llamada suena en `max(1, ⌊agentes libres / llamadas esperando⌋)` agentes, empezando por los que llevan más tiempo disponibles. Con 10 agentes libres y 1 llamada, suena en los 10. Con 10 agentes y 5 llamadas, cada una suena en 2. Así no quedan 19 agentes mirando una sola llamada mientras otras esperan.
 3. **Orden de llegada.** Una llamada nueva no adelanta a las que ya están en cola con la misma campaña y producto. Cuando un agente queda libre, recibe la más antigua.
 

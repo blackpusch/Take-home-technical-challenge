@@ -1,6 +1,6 @@
 # Métricas del panel
 
-El panel muestra las métricas mínimas del enunciado y cuatro más que hacen falta para operar el sistema. Cada una responde una pregunta concreta y lleva a una acción. Todas salen de `GET /api/metrics` ([queries.ts](../apps/api/src/domain/queries.ts)), calculadas sobre la última hora, y se publican por WebSocket como máximo dos veces por segundo.
+El panel muestra las métricas mínimas del enunciado y cinco más que hacen falta para operar el sistema. Cada una responde una pregunta concreta y lleva a una acción. Todas salen de `GET /api/metrics` ([queries.ts](../apps/api/src/domain/queries.ts)), calculadas sobre la última hora, y se publican por WebSocket como máximo dos veces por segundo.
 
 ## Mínimas del enunciado
 

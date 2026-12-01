@@ -8,6 +8,7 @@ MVP del Reto 2 de la prueba técnica Fullstack de Ecomfy. Cuando un prospecto ll
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Diagrama de componentes, justificación del stack, manejo de errores, escalabilidad e integración con Twilio o Telnyx |
 | [docs/LOAD_TEST.md](docs/LOAD_TEST.md) | Simulación de 500 llamadas concurrentes: método, números y análisis |
 | [docs/METRICS.md](docs/METRICS.md) | Cada métrica del panel: cómo se calcula y por qué está |
+| Reto 1 (contactabilidad) | Se entrega como PDF adjunto al correo de respuesta, no está en este repositorio |
 
 ## Qué está implementado y qué es propuesta
 
@@ -160,12 +161,13 @@ El panel se autentica con la cookie de sesión del login. Cada ruta exige un per
 | `GET /api/roles`, `PUT /api/roles/:role/permissions` | `users:manage` / `roles:manage` | Matriz de permisos por rol |
 | `GET /api/agents` | `monitor:view`, `consoles:any` o `users:manage` | Agentes con estadísticas |
 | `POST /api/agents`, `PATCH /api/agents/:id` | `agents:manage` | Crear (devuelve el token una sola vez), editar o cambiar estado |
+| `PUT /api/agents/samples/:key` | `agents:manage` | Crear un agente de ejemplo; repetir la petición con la misma clave devuelve el mismo agente |
 | `POST /api/agents/:id/token` | `consoles:any` | Token para abrir la consola demo (invalida el anterior; rechazado si el agente tiene usuario) |
 | `GET /api/calls`, `GET /api/calls/:id`, `GET /api/metrics`, `GET /api/integrity`, `GET /api/events` | `monitor:view` | Llamadas, indicadores, invariantes y eventos |
 | `POST /api/simulator/calls`, `POST /api/simulator/calls/:id/hangup` | `simulator:use` | Simular llamadas entrantes y que el prospecto cuelga |
 | `POST /api/calls/:id/claim`, `/reject`, `/hangup`; `PATCH /api/me/status` | Agente (token o `console:own`) | Equivalentes REST de los eventos de socket |
 
-Eventos de socket del agente: `call.claim`, `call.reject`, `call.hangup`, `agent.status` y `offer.delivered`, todos con ack. El servidor emite `agent.sync`, `call.offer`, `call.withdrawn`, `call.updated` y `agent.updated`. El panel recibe `call.updated`, `agent.updated`, `event` y `metrics`.
+Eventos de socket del agente: `call.claim`, `call.reject`, `call.hangup`, `agent.status` y `agent.sync`, con ack, y `offer.delivered`, sin ack. El servidor emite `agent.sync`, `call.offer`, `call.withdrawn`, `call.updated` y `agent.updated`. El panel recibe `call.updated`, `agent.updated`, `event` y `metrics`.
 
 ## Variables de entorno
 
@@ -175,7 +177,7 @@ Todas están en [.env.example](.env.example) con su explicación. Las que import
 | --- | --- | --- |
 | `DATABASE_URL`, `REDIS_URL` | local | Conexiones |
 | `ADMIN_API_KEY`, `WEBHOOK_SECRET` | valores de desarrollo | **Cambiar en producción** (con `NODE_ENV=production` la API no arranca con ellos, salvo `ALLOW_DEV_DEFAULTS=true`) |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | `admin@ecomfy.local`, `admin-dev-1234` | Primer administrador, creado si no hay usuarios. **Cambiar en producción** |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | `admin@ecomfy.local`, `admin-dev-1234` | Primer administrador, creado si no hay usuarios. **Cambiar en producción** (con `NODE_ENV=production` la API tampoco arranca con la contraseña por defecto) |
 | `SESSION_TTL_HOURS`, `COOKIE_SECURE` | 12, `false` | Duración de la sesión; `true` cuando el panel va por HTTPS |
 | `RING_TIMEOUT_MS` | 20000 | Cuánto suena una llamada antes de darse por no contestada |
 | `QUEUE_TIMEOUT_MS` | 60000 | Espera máxima en cola sin agentes |
@@ -205,13 +207,13 @@ Todas están en [.env.example](.env.example) con su explicación. Las que import
 
 ## Para llevarlo a producción
 
-1. Autenticación real en el panel (SSO o login con sesión) y permisos por rol.
+1. SSO (Google Workspace u Okta) y MFA para el panel, y recuperación de contraseña por correo.
 2. Adaptador de Twilio o Telnyx, y tabla de números para asignar campaña y producto según el número marcado.
 3. Outbox transaccional para las notificaciones y una cola compartida (BullMQ o SQS) para el despacho.
 4. PgBouncer, réplicas de lectura para el panel y particionado de `call_events`.
 5. Observabilidad: métricas en Prometheus, trazas con OpenTelemetry y alertas sobre espera en cola, p95 de asignación e integridad.
 6. Tiempo de post-llamada configurable, prioridad por campaña y límites de capacidad por agente o por comprador.
-7. CI con la suite completa y la simulación de carga reducida en cada pull request.
+7. Sumar al CI actual una simulación de carga reducida en cada pull request, que falle si `/api/integrity` detecta una asignación duplicada.
 
 ## Herramientas utilizadas
 

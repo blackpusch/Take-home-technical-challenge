@@ -72,7 +72,7 @@ CREATE TABLE call_events (
 CREATE INDEX call_events_call_idx ON call_events (call_id, id);
 CREATE INDEX call_events_type_at_idx ON call_events (type, at);
 
--- Registro de webhooks procesados: segunda capa de idempotencia (la primera está en Redis).
+-- Registro de webhooks procesados: idempotencia por ID de evento (ver docs/ARCHITECTURE.md).
 CREATE TABLE webhook_events (
   provider    text NOT NULL,
   event_id    text NOT NULL,
