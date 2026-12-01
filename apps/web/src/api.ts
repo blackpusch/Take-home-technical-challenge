@@ -1,10 +1,62 @@
 import { io, type Socket } from 'socket.io-client';
 
 /**
- * Clave de administración para el panel. En este MVP vive en una variable de entorno del frontend,
- * lo cual solo es aceptable en desarrollo local: en producción el panel usaría login con sesión (ver README).
+ * El panel se autentica con la cookie de sesión del login (HttpOnly: este código no la ve).
+ * El navegador la envía sola en cada petición y en el WebSocket, porque todo es del mismo origen.
  */
-export const ADMIN_KEY = import.meta.env.VITE_ADMIN_API_KEY ?? 'dev-admin-key-change-me';
+
+export type Permission =
+  | 'monitor:view' | 'simulator:use' | 'agents:manage' | 'consoles:any' | 'console:own' | 'users:manage' | 'roles:manage';
+
+export interface SessionUser {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+  roleLabel: string;
+  agentId: string | null;
+}
+
+export interface Me {
+  user: SessionUser;
+  permissions: Permission[];
+}
+
+export interface UserRow {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+  role_label: string;
+  agent_id: string | null;
+  agent_name: string | null;
+  active: boolean;
+  created_at: string;
+  last_login_at: string | null;
+}
+
+export interface RoleRow {
+  key: string;
+  label: string;
+  locked: boolean;
+  permissions: Permission[];
+}
+
+export interface PermissionInfo {
+  key: Permission;
+  label: string;
+  adminOnly: boolean;
+}
+
+/** Error de la API con el código que devolvió el backend (por ejemplo, 'last_admin'). */
+export class ApiError extends Error {
+  constructor(public code: string, public status: number) {
+    super(code);
+  }
+}
+
+/** Evento que avisa a la app de que la sesión terminó (vencida, revocada o cerrada en otra pestaña). */
+export const SESSION_EXPIRED = 'ecomfy:session-expired';
 
 export type CallStatus =
   | 'received' | 'queued' | 'ringing' | 'assigned' | 'connected'
@@ -90,18 +142,25 @@ export interface Offer {
   connectedAt?: string | null;
 }
 
-export async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(path, {
     ...init,
-    headers: { 'content-type': 'application/json', 'x-api-key': ADMIN_KEY, ...(init.headers ?? {}) },
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json', ...(init.headers ?? {}) },
   });
   const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error ?? `HTTP ${res.status}`);
+  if (res.status === 401 && path !== '/api/auth/login') window.dispatchEvent(new Event(SESSION_EXPIRED));
+  if (!res.ok) throw new ApiError(body.error ?? `HTTP ${res.status}`, res.status);
   return body as T;
 }
 
 export function monitorSocket(): Socket {
-  return io({ auth: { role: 'monitor', apiKey: ADMIN_KEY }, transports: ['websocket'] });
+  return io({ auth: { role: 'monitor' }, transports: ['websocket'] });
+}
+
+/** Consola propia del agente: el servidor la identifica por la sesión del usuario vinculado. */
+export function ownAgentSocket(): Socket {
+  return io({ auth: { role: 'agent' }, transports: ['websocket'], forceNew: true });
 }
 
 export function agentSocket(token: string): Socket {
@@ -135,6 +194,31 @@ export const REASON_LABEL: Record<string, string> = {
   call_not_found: 'La llamada no existe',
   agent_on_call: 'Termina tu llamada antes de cambiar de estado',
   internal_error: 'Error del servidor; intenta de nuevo',
+};
+
+/** Mensajes de los errores de usuarios, roles y login. */
+export const AUTH_ERROR_LABEL: Record<string, string> = {
+  invalid_credentials: 'Correo o contraseña incorrectos.',
+  wrong_password: 'La contraseña actual no es correcta.',
+  email_taken: 'Ya existe un usuario con ese correo.',
+  agent_required: 'Un usuario agente necesita un agente vinculado.',
+  agent_already_linked: 'Ese agente ya está vinculado a otro usuario.',
+  agent_not_found: 'El agente no existe.',
+  admin_only: 'Solo un administrador puede hacer esto.',
+  last_admin: 'Debe quedar al menos un administrador activo.',
+  cannot_deactivate_self: 'No puedes desactivar tu propio usuario.',
+  cannot_change_own_role: 'No puedes cambiar tu propio rol.',
+  role_locked: 'El rol administrador no se puede editar.',
+  permission_admin_only: 'Ese permiso es solo del administrador.',
+  forbidden: 'No tienes permiso para esto.',
+  agent_has_user: 'Este agente tiene usuario propio: atiende desde su cuenta en "Mi consola".',
+  use_change_password: 'Tu propia contraseña se cambia en Mi cuenta, con la actual.',
+  invalid_request: 'Revisa los datos: falta algo o tiene un formato inválido.',
+};
+
+export const errorText = (err: unknown) => {
+  const code = err instanceof ApiError ? err.code : (err as Error).message;
+  return AUTH_ERROR_LABEL[code] ?? REASON_LABEL[code] ?? code;
 };
 
 export function ms(from?: string | null, to?: string | null): number | null {

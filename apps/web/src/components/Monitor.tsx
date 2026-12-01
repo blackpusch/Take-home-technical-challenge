@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
-  adminFetch, AGENT_STATUS_LABEL, agentStateLabel, fmtClock, fmtMs, fmtPct, fmtTime, ms, STATUS_LABEL,
+  apiFetch, AGENT_STATUS_LABEL, agentStateLabel, fmtClock, fmtMs, fmtPct, fmtTime, ms, STATUS_LABEL,
   type Agent, type Call, type CallStatus, type Integrity, type LoggedEvent, type Metrics,
 } from '../api';
 
@@ -81,7 +81,7 @@ function Indicators({ m, integrity }: { m: Metrics | null; integrity: Integrity 
   );
 }
 
-function CallsTable({ calls, agents }: { calls: Call[]; agents: Map<string, Agent> }) {
+function CallsTable({ calls, agents, canSimulate }: { calls: Call[]; agents: Map<string, Agent>; canSimulate: boolean }) {
   const [filter, setFilter] = useState<'active' | 'all' | 'ended'>('active');
   const [busy, setBusy] = useState<string | null>(null);
   const shown = calls.filter((c) => filter === 'all' || (filter === 'active') === ACTIVE.includes(c.status)).slice(0, 100);
@@ -90,7 +90,7 @@ function CallsTable({ calls, agents }: { calls: Call[]; agents: Map<string, Agen
   const hangup = async (id: string) => {
     setBusy(id);
     try {
-      await adminFetch(`/api/simulator/calls/${id}/hangup`, { method: 'POST' });
+      await apiFetch(`/api/simulator/calls/${id}/hangup`, { method: 'POST' });
     } finally {
       setBusy(null);
     }
@@ -155,7 +155,7 @@ function CallsTable({ calls, agents }: { calls: Call[]; agents: Map<string, Agen
                     <td className="num">{fmtMs(ms(c.ringing_at, ringEnd))}</td>
                     <td className="num">{fmtMs(ms(c.assigned_at, c.connected_at))}</td>
                     <td>
-                      {ACTIVE.includes(c.status) && (
+                      {canSimulate && ACTIVE.includes(c.status) && (
                         <button className="link" disabled={busy === c.id} onClick={() => void hangup(c.id)}>
                           Colgar como prospecto
                         </button>
@@ -296,6 +296,7 @@ export function Monitor(props: {
   metrics: Metrics | null;
   events: LoggedEvent[];
   integrity: Integrity | null;
+  canSimulate?: boolean;
 }) {
   const calls = useMemo(
     () => [...props.calls.values()].sort((a, b) => b.received_at.localeCompare(a.received_at)),
@@ -307,7 +308,7 @@ export function Monitor(props: {
       <Pipeline m={props.metrics} />
       <Indicators m={props.metrics} integrity={props.integrity} />
       <div className="monitor-grid">
-        <CallsTable calls={calls} agents={props.agents} />
+        <CallsTable calls={calls} agents={props.agents} canSimulate={!!props.canSimulate} />
         <AgentsTable agents={agents} />
         <EventLog events={props.events} agents={props.agents} />
       </div>

@@ -1,0 +1,274 @@
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import {
+  apiFetch, errorText, fmtTime, type Agent, type Me, type Permission, type PermissionInfo, type RoleRow, type UserRow,
+} from '../api';
+
+const splitTags = (value: string) => value.split(',').map((v) => v.trim()).filter(Boolean);
+
+interface UserForm {
+  name: string;
+  email: string;
+  password: string;
+  role: string;
+  /** '' sin agente, 'new' crear uno nuevo, o el id de un agente existente. */
+  agent: string;
+  campaigns: string;
+  products: string;
+}
+
+const EMPTY: UserForm = { name: '', email: '', password: '', role: 'agent', agent: 'new', campaigns: 'vida', products: 'seguro-vida' };
+
+/** Alta y edición de usuarios, y matriz de permisos por rol. */
+export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canManageAgents: boolean; canManageRoles: boolean }) {
+  const [users, setUsers] = useState<UserRow[]>([]);
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [roles, setRoles] = useState<RoleRow[]>([]);
+  const [catalog, setCatalog] = useState<PermissionInfo[]>([]);
+  const [form, setForm] = useState<UserForm>(EMPTY);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    const [u, a, r] = await Promise.all([
+      apiFetch<UserRow[]>('/api/users'),
+      apiFetch<Agent[]>('/api/agents'),
+      apiFetch<{ roles: RoleRow[]; permissions: PermissionInfo[] }>('/api/roles'),
+    ]);
+    setUsers(u);
+    setAgents(a);
+    setRoles(r.roles);
+    setCatalog(r.permissions);
+  }, []);
+
+  useEffect(() => {
+    void load().catch((err) => setMessage({ ok: false, text: errorText(err) }));
+  }, [load]);
+
+  const linked = new Set(users.map((u) => u.agent_id).filter(Boolean));
+  const freeAgents = agents.filter((a) => !linked.has(a.id));
+  const isAdmin = me.user.role === 'admin';
+  const assignable = roles.filter((r) => isAdmin || !r.locked);
+
+  const create = async (e: FormEvent) => {
+    e.preventDefault();
+    setMessage(null);
+    try {
+      let agentId: string | null = null;
+      if (form.agent === 'new') {
+        // El usuario agente necesita su agente: se crea con el mismo nombre.
+        const { agent } = await apiFetch<{ agent: Agent }>('/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({ name: form.name, campaigns: splitTags(form.campaigns), products: splitTags(form.products) }),
+        });
+        agentId = agent.id;
+      } else if (form.agent) agentId = form.agent;
+      await apiFetch('/api/users', {
+        method: 'POST',
+        body: JSON.stringify({ name: form.name, email: form.email, password: form.password, role: form.role, agentId }),
+      });
+      setMessage({ ok: true, text: `Usuario ${form.email} creado. Ya puede entrar con su correo y contraseña.` });
+      setForm({ ...EMPTY, agent: canManageAgents ? 'new' : '' });
+      await load();
+    } catch (err) {
+      setMessage({ ok: false, text: errorText(err) });
+    }
+  };
+
+  const update = async (id: string, patch: Record<string, unknown>, done: string) => {
+    setMessage(null);
+    try {
+      await apiFetch(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
+      setMessage({ ok: true, text: done });
+      setEditing(null);
+      await load();
+    } catch (err) {
+      setMessage({ ok: false, text: errorText(err) });
+    }
+  };
+
+  const toggleRolePermission = async (role: RoleRow, perm: Permission) => {
+    const next = role.permissions.includes(perm) ? role.permissions.filter((p) => p !== perm) : [...role.permissions, perm];
+    setMessage(null);
+    try {
+      await apiFetch(`/api/roles/${role.key}/permissions`, { method: 'PUT', body: JSON.stringify({ permissions: next }) });
+      await load();
+    } catch (err) {
+      setMessage({ ok: false, text: errorText(err) });
+    }
+  };
+
+  const needsAgent = form.role === 'agent';
+
+  return (
+    <div className="users-view">
+      {message && <p className={`feedback ${message.ok ? 'feedback-ok' : 'feedback-bad'} banner`} role="status">{message.text}</p>}
+
+      <section className="panel" aria-labelledby="users-title">
+        <header className="panel-head"><h2 id="users-title">Usuarios</h2></header>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Usuario</th><th>Rol</th><th>Agente</th><th>Estado</th><th className="num">Último ingreso</th><th><span className="sr-only">Acciones</span></th></tr>
+            </thead>
+            <tbody>
+              {users.map((u) => (
+                <UserRowView
+                  key={u.id}
+                  user={u}
+                  self={u.id === me.user.id}
+                  editing={editing === u.id}
+                  roles={assignable}
+                  agents={[...freeAgents, ...agents.filter((a) => a.id === u.agent_id)]}
+                  readOnly={u.role === 'admin' && !isAdmin}
+                  onEdit={() => setEditing(editing === u.id ? null : u.id)}
+                  onSave={(patch, done) => void update(u.id, patch, done)}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <form className="panel form" onSubmit={(e) => void create(e)}>
+        <h2>Nuevo usuario</h2>
+        <div className="fields">
+          <label>Nombre<input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} required /></label>
+          <label>Correo<input type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} required /></label>
+          <label>Contraseña inicial
+            <input type="password" autoComplete="new-password" minLength={8} value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} required />
+          </label>
+          <label>Rol
+            <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value })}>
+              {assignable.map((r) => <option key={r.key} value={r.key}>{r.label}</option>)}
+            </select>
+          </label>
+          <label>Agente vinculado
+            <select value={form.agent} onChange={(e) => setForm({ ...form, agent: e.target.value })}>
+              {!needsAgent && <option value="">Sin agente</option>}
+              {canManageAgents && <option value="new">Crear un agente nuevo con su nombre</option>}
+              {freeAgents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select>
+          </label>
+        </div>
+        {form.agent === 'new' && (
+          <div className="fields">
+            <label>Campañas del agente<input value={form.campaigns} onChange={(e) => setForm({ ...form, campaigns: e.target.value })} placeholder="vida, salud" required /></label>
+            <label>Productos del agente<input value={form.products} onChange={(e) => setForm({ ...form, products: e.target.value })} placeholder="seguro-vida" required /></label>
+          </div>
+        )}
+        <p className="hint">
+          {needsAgent
+            ? 'Un usuario agente atiende llamadas en "Mi consola" como el agente vinculado.'
+            : 'Vincular un agente es opcional: permite que este usuario también atienda llamadas.'}
+        </p>
+        <div className="actions"><button className="primary" type="submit">Crear usuario</button></div>
+      </form>
+
+      <section className="panel" aria-labelledby="roles-title">
+        <header className="panel-head"><h2 id="roles-title">Permisos por rol</h2></header>
+        <p className="hint">
+          El rol Administrador tiene siempre todos los permisos y no se edita. Gestionar usuarios y cambiar permisos son
+          solo del administrador: equivalen a poder darse cualquier otro permiso.
+          {!canManageRoles && ' Puedes ver la matriz, pero no cambiarla.'}
+        </p>
+        <div className="table-wrap">
+          <table className="matrix">
+            <thead>
+              <tr><th>Permiso</th>{roles.map((r) => <th key={r.key} className="center">{r.label}</th>)}</tr>
+            </thead>
+            <tbody>
+              {catalog.map((p) => (
+                <tr key={p.key}>
+                  <td>{p.label}<span className="sub"><code>{p.key}</code></span></td>
+                  {roles.map((r) => (
+                    <td key={r.key} className="center">
+                      <input
+                        type="checkbox"
+                        aria-label={`${p.label}: ${r.label}`}
+                        checked={r.permissions.includes(p.key)}
+                        disabled={!canManageRoles || r.locked || p.adminOnly}
+                        onChange={() => void toggleRolePermission(r, p.key)}
+                      />
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function UserRowView(props: {
+  user: UserRow;
+  self: boolean;
+  editing: boolean;
+  roles: RoleRow[];
+  agents: Agent[];
+  readOnly: boolean;
+  onEdit: () => void;
+  onSave: (patch: Record<string, unknown>, done: string) => void;
+}) {
+  const { user: u } = props;
+  const [role, setRole] = useState(u.role);
+  const [agent, setAgent] = useState(u.agent_id ?? '');
+  const [password, setPassword] = useState('');
+
+  return (
+    <>
+      <tr className={u.active ? undefined : 'inactive'}>
+        <td>{u.name}{props.self && ' (tú)'}<span className="sub">{u.email}</span></td>
+        <td>{u.role_label}</td>
+        <td>{u.agent_name ?? '—'}</td>
+        <td>{u.active ? 'Activo' : 'Desactivado'}</td>
+        <td className="num">{u.last_login_at ? fmtTime(u.last_login_at) : 'Nunca'}</td>
+        <td className="nowrap">
+          {!props.readOnly && <button className="link" onClick={props.onEdit}>{props.editing ? 'Cerrar' : 'Editar'}</button>}
+        </td>
+      </tr>
+      {props.editing && (
+        <tr className="edit-row">
+          <td colSpan={6}>
+            <div className="edit-grid">
+              <label>Rol
+                <select value={role} disabled={props.self} onChange={(e) => setRole(e.target.value)}>
+                  {props.roles.map((r) => <option key={r.key} value={r.key}>{r.label}</option>)}
+                </select>
+              </label>
+              <label>Agente vinculado
+                <select value={agent} onChange={(e) => setAgent(e.target.value)}>
+                  <option value="">Sin agente</option>
+                  {props.agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                </select>
+              </label>
+              <div className="actions">
+                <button
+                  className="primary"
+                  onClick={() => props.onSave({ role, agentId: agent || null }, `Se actualizó a ${u.name}. Sus sesiones se cerraron si cambió el rol o el agente.`)}
+                >Guardar</button>
+              </div>
+              {!props.self && (
+                <>
+                  <label>Nueva contraseña
+                    <input type="password" autoComplete="new-password" minLength={8} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Mínimo 8 caracteres" />
+                  </label>
+                  <div className="actions">
+                    <button disabled={password.length < 8} onClick={() => props.onSave({ password }, `Contraseña de ${u.name} cambiada; sus sesiones se cerraron.`)}>
+                      Restablecer contraseña
+                    </button>
+                    <button
+                      className={u.active ? 'danger' : undefined}
+                      onClick={() => props.onSave({ active: !u.active }, u.active ? `${u.name} quedó desactivado y se cerraron sus sesiones.` : `${u.name} quedó activo.`)}
+                    >{u.active ? 'Desactivar' : 'Activar'}</button>
+                  </div>
+                </>
+              )}
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  adminFetch, monitorSocket, type Agent, type Call, type Integrity, type LoggedEvent, type Metrics,
+  apiFetch, monitorSocket, type Agent, type Call, type Integrity, type LoggedEvent, type Metrics,
 } from './api';
 
 /**
@@ -8,7 +8,7 @@ import {
  * Las llamadas y agentes llegan como filas completas; las estadísticas por agente se refrescan por REST
  * de forma agrupada (como máximo una vez por segundo), porque dependen de agregaciones.
  */
-export function useMonitor() {
+export function useMonitor(access: { monitor: boolean; agents: boolean }) {
   const [calls, setCalls] = useState<Map<string, Call>>(new Map());
   const [agents, setAgents] = useState<Map<string, Agent>>(new Map());
   const [metrics, setMetrics] = useState<Metrics | null>(null);
@@ -20,9 +20,10 @@ export function useMonitor() {
 
   useEffect(() => {
     let alive = true;
+    if (!access.monitor && !access.agents) return;
 
     const loadAgents = async () => {
-      const list = await adminFetch<Agent[]>('/api/agents');
+      const list = await apiFetch<Agent[]>('/api/agents');
       if (alive) setAgents(new Map(list.map((a) => [a.id, a])));
     };
     const scheduleAgents = () => {
@@ -33,12 +34,17 @@ export function useMonitor() {
       }, 1000);
     };
     const loadAll = async () => {
+      if (!access.monitor) {
+        // Sin permiso de monitoreo (por ejemplo, solo consolas demo): basta la lista de agentes.
+        await loadAgents().catch(() => undefined);
+        return;
+      }
       try {
         const [c, m, e, i] = await Promise.all([
-          adminFetch<Call[]>('/api/calls?limit=200'),
-          adminFetch<Metrics>('/api/metrics'),
-          adminFetch<LoggedEvent[]>('/api/events'),
-          adminFetch<Integrity>('/api/integrity'),
+          apiFetch<Call[]>('/api/calls?limit=200'),
+          apiFetch<Metrics>('/api/metrics'),
+          apiFetch<LoggedEvent[]>('/api/events'),
+          apiFetch<Integrity>('/api/integrity'),
         ]);
         await loadAgents();
         if (!alive) return;
@@ -53,12 +59,26 @@ export function useMonitor() {
     };
 
     void loadAll();
+    if (!access.monitor) {
+      const poll = window.setInterval(() => void loadAgents().catch(() => undefined), 5000);
+      return () => {
+        alive = false;
+        window.clearInterval(poll);
+      };
+    }
     const socket = monitorSocket();
     socket.on('connect', () => {
       setConnected(true);
       void loadAll(); // tras una reconexión, se resincroniza todo
     });
-    socket.on('disconnect', () => setConnected(false));
+    socket.on('disconnect', (reason) => {
+      setConnected(false);
+      // El servidor cortó el socket: permisos cambiados o sesión revocada. Si la sesión sigue
+      // válida se reconecta (y se vuelve a autorizar); si no, apiFetch avisa y se vuelve al login.
+      if (reason === 'io server disconnect') {
+        void apiFetch('/api/auth/me').then(() => alive && socket.connect(), () => undefined);
+      }
+    });
     socket.on('connect_error', () => setConnected(false));
     socket.on('call.updated', (call: Call) => {
       setCalls((prev) => {
@@ -76,7 +96,7 @@ export function useMonitor() {
     socket.on('event', (e: LoggedEvent) => setEvents((prev) => [e, ...prev].slice(0, 200)));
 
     const integrityTimer = window.setInterval(() => {
-      void adminFetch<Integrity>('/api/integrity').then((i) => alive && setIntegrity(i)).catch(() => undefined);
+      void apiFetch<Integrity>('/api/integrity').then((i) => alive && setIntegrity(i)).catch(() => undefined);
     }, 5000);
     // Los minutos que lleva sonando o en cola cambian aunque no haya eventos.
     const tick = window.setInterval(() => setCalls((prev) => new Map(prev)), 1000);
@@ -88,7 +108,7 @@ export function useMonitor() {
       window.clearInterval(tick);
       if (refreshTimer.current) window.clearTimeout(refreshTimer.current);
     };
-  }, []);
+  }, [access.monitor, access.agents]);
 
   return { calls, agents, metrics, events, integrity, connected, error };
 }

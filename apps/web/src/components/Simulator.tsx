@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { adminFetch } from '../api';
+import { apiFetch } from '../api';
 
 const SAMPLE_AGENTS = [
   { name: 'Ana Rivera', campaigns: ['vida'], products: ['seguro-vida'] },
@@ -9,7 +9,7 @@ const SAMPLE_AGENTS = [
 
 const splitTags = (value: string) => value.split(',').map((v) => v.trim()).filter(Boolean);
 
-export function Simulator() {
+export function Simulator({ canManageAgents }: { canManageAgents: boolean }) {
   const [campaign, setCampaign] = useState('vida');
   const [product, setProduct] = useState('seguro-vida');
   const [from, setFrom] = useState('');
@@ -28,7 +28,7 @@ export function Simulator() {
     e.preventDefault();
     setCallError(null);
     try {
-      const results = await adminFetch<Array<{ status: string }>>('/api/simulator/calls', {
+      const results = await apiFetch<Array<{ status: string }>>('/api/simulator/calls', {
         method: 'POST',
         body: JSON.stringify({ campaign, product, count, duplicate, ...(from ? { from } : {}) }),
       });
@@ -45,7 +45,7 @@ export function Simulator() {
   };
 
   const createAgent = async (payload: { name: string; campaigns: string[]; products: string[] }) => {
-    await adminFetch('/api/agents', { method: 'POST', body: JSON.stringify(payload) });
+    await apiFetch('/api/agents', { method: 'POST', body: JSON.stringify(payload) });
   };
 
   const submitAgent = async (e: FormEvent) => {
@@ -94,7 +94,7 @@ export function Simulator() {
         {callError && <p className="feedback feedback-bad" role="alert">{callError}</p>}
       </form>
 
-      <form className="panel form" onSubmit={(e) => void submitAgent(e)}>
+      {canManageAgents && <form className="panel form" onSubmit={(e) => void submitAgent(e)}>
         <h2>Crear agente</h2>
         <p className="hint">Un agente recibe llamadas de las campañas y productos que tenga asignados.</p>
         <div className="fields">
@@ -108,7 +108,7 @@ export function Simulator() {
         </div>
         {agentResult && <p className="feedback feedback-ok" role="status">{agentResult}</p>}
         {agentError && <p className="feedback feedback-bad" role="alert">{agentError}</p>}
-      </form>
+      </form>}
     </div>
   );
 }

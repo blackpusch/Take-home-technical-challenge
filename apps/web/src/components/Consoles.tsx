@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import {
-  adminFetch, agentSocket, AGENT_STATUS_LABEL, fmtClock, fmtMs, REASON_LABEL, STATUS_LABEL,
+  apiFetch, agentSocket, AGENT_STATUS_LABEL, errorText, fmtClock, fmtMs, ownAgentSocket, REASON_LABEL, STATUS_LABEL,
   type Agent, type AgentStatus, type Offer,
 } from '../api';
 
@@ -16,14 +16,17 @@ interface ClaimFeedback {
 }
 
 /**
- * Consola de un agente: se conecta por WebSocket con el token del agente, muestra la oferta que está
- * sonando y la llamada activa. Varias consolas en la misma pantalla simulan varios agentes.
+ * Consola de un agente: muestra la oferta que está sonando y la llamada activa.
+ * - Consola demo (`agent`): el panel pide un token para ese agente; varias consolas en la misma
+ *   pantalla simulan varios agentes.
+ * - Consola propia (`own`): el agente que inició sesión, identificado por su sesión.
  */
-const AgentConsole = forwardRef<ConsoleHandle, { agent: Agent; onClose: () => void }>(({ agent, onClose }, ref) => {
+const AgentConsole = forwardRef<ConsoleHandle, { agent?: Agent; own?: boolean; onClose?: () => void }>(({ agent, own, onClose }, ref) => {
   const socketRef = useRef<Socket | null>(null);
+  const [info, setInfo] = useState<Agent | undefined>(agent);
   const [state, setState] = useState<'connecting' | 'online' | 'offline'>('connecting');
-  const [status, setStatus] = useState<AgentStatus>(agent.status);
-  const [statusSince, setStatusSince] = useState<string | undefined>(agent.status_changed_at);
+  const [status, setStatus] = useState<AgentStatus>(agent?.status ?? 'offline');
+  const [statusSince, setStatusSince] = useState<string | undefined>(agent?.status_changed_at);
   const [offers, setOffers] = useState<Offer[]>([]);
   const [active, setActive] = useState<Offer | null>(null);
   const [feedback, setFeedback] = useState<ClaimFeedback | null>(null);
@@ -34,15 +37,20 @@ const AgentConsole = forwardRef<ConsoleHandle, { agent: Agent; onClose: () => vo
   useEffect(() => {
     let socket: Socket | null = null;
     let cancelled = false;
-    // Cada consola pide un token nuevo para el agente (invalida el anterior).
-    adminFetch<{ token: string }>(`/api/agents/${agent.id}/token`, { method: 'POST' })
-      .then(({ token }) => {
-        if (cancelled) return;
-        socket = agentSocket(token);
+    const attach = (s: Socket) => {
+        socket = s;
         socketRef.current = socket;
         socket.on('connect', () => setState('online'));
-        socket.on('disconnect', () => setState('offline'));
+        socket.on('disconnect', (reason) => {
+          setState('offline');
+          // En la consola propia, si el servidor cortó (permisos o sesión), se verifica la sesión y se reconecta.
+          if (own && reason === 'io server disconnect' && !cancelled) {
+            void apiFetch('/api/auth/me').then(() => !cancelled && s.connect(), () => undefined);
+          }
+        });
+        socket.on('connect_error', () => setState('offline'));
         socket.on('agent.sync', (sync: { agent: Agent; offers: Offer[]; activeCall: Offer | null }) => {
+          setInfo(sync.agent);
           setStatus(sync.agent.status);
           setStatusSince(sync.agent.status_changed_at);
           setOffers(sync.offers);
@@ -67,15 +75,26 @@ const AgentConsole = forwardRef<ConsoleHandle, { agent: Agent; onClose: () => vo
           if (['assigned', 'connected'].includes(call.status)) setActive(call);
           else setActive((prev) => (prev?.callId === call.callId ? null : prev));
         });
-      })
-      .catch(() => setState('offline'));
+    };
+    if (own) attach(ownAgentSocket());
+    else if (agent) {
+      // Cada consola demo pide un token nuevo para el agente (invalida el anterior).
+      apiFetch<{ token: string }>(`/api/agents/${agent.id}/token`, { method: 'POST' })
+        .then(({ token }) => {
+          if (!cancelled) attach(agentSocket(token));
+        })
+        .catch((err) => {
+          setState('offline');
+          if (!cancelled) setFeedback({ ok: false, text: errorText(err) });
+        });
+    }
     const tick = window.setInterval(() => setNow(Date.now()), 250);
     return () => {
       cancelled = true;
       window.clearInterval(tick);
       socket?.disconnect();
     };
-  }, [agent.id]);
+  }, [agent?.id, own]);
 
   const emit = async (event: string, payload: unknown) => {
     const socket = socketRef.current;
@@ -117,14 +136,14 @@ const AgentConsole = forwardRef<ConsoleHandle, { agent: Agent; onClose: () => vo
   const waitingFor = status === 'available' ? elapsed(statusSince) : null;
 
   return (
-    <article className={`console console-${status}`} aria-label={`Consola de ${agent.name}`}>
+    <article className={`console console-${status}`} aria-label={`Consola de ${info?.name ?? 'agente'}`}>
       <header className="console-head">
         <div>
-          <h3>{agent.name}</h3>
-          <p className="sub">{agent.campaigns.join(', ')}<br />{agent.products.join(', ')}</p>
+          <h3>{info?.name ?? 'Mi consola'}</h3>
+          {info && <p className="sub">{info.campaigns.join(', ')}<br />{info.products.join(', ')}</p>}
         </div>
         <span className={`conn conn-${state}`}>{{ connecting: 'Conectando', online: 'En línea', offline: 'Sin conexión' }[state]}</span>
-        <button className="icon" onClick={onClose} aria-label={`Cerrar consola de ${agent.name}`}>×</button>
+        {onClose && <button className="icon" onClick={onClose} aria-label={`Cerrar consola de ${info?.name ?? 'agente'}`}>×</button>}
       </header>
 
       <div className="segmented full" role="group" aria-label="Estado del agente">
@@ -220,3 +239,14 @@ export function Consoles({ agents }: { agents: Map<string, Agent> }) {
   );
 }
 
+/** Consola del agente que inició sesión: solo la suya, identificada por la sesión. */
+export function MyConsole() {
+  return (
+    <div className="my-console">
+      <p className="hint">
+        Ponte en Disponible para recibir llamadas. Mantén esta pestaña abierta: si la cierras, dejas de estar conectado.
+      </p>
+      <AgentConsole own />
+    </div>
+  );
+}

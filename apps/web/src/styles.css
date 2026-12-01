@@ -262,3 +262,38 @@ label.check input { width: auto; }
   .stage-value { font-size: 28px; }
   .form .fields { grid-template-columns: 1fr; }
 }
+
+/* ---------- login y sesión ---------- */
+.splash { padding: 48px; color: var(--muted); text-align: center; }
+.login-page { min-height: 100vh; display: grid; place-items: center; padding: 24px; background: var(--ink); }
+.login-card {
+  width: min(400px, 100%); background: var(--surface); border-radius: var(--radius-m); padding: 28px;
+  display: grid; gap: 14px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+}
+.login-card h1 { font-size: 20px; font-weight: 700; font-stretch: 108%; }
+.login-brand .brand-sub { color: var(--muted); }
+.user-menu { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+.live + .user-menu { margin-left: 16px; }
+.user-chip {
+  background: none; border: 1px solid rgba(255, 255, 255, 0.18); color: #fff; display: grid; text-align: left;
+  padding: 4px 12px; line-height: 1.25;
+}
+.user-chip[aria-current='page'] { background: rgba(255, 255, 255, 0.14); }
+.user-chip:hover:not(:disabled) { border-color: #fff; }
+.user-name { font-size: 13px; font-weight: 650; }
+.user-role { font-size: 11.5px; color: #aab6ca; font-weight: 500; }
+.logout { background: none; border-color: rgba(255, 255, 255, 0.18); color: #c9d2e1; }
+.logout:hover:not(:disabled) { border-color: #fff; color: #fff; }
+
+/* ---------- usuarios, roles y cuenta ---------- */
+.users-view, .account { display: grid; gap: 18px; max-width: 1100px; }
+.my-console { max-width: 420px; display: grid; gap: 14px; }
+.matrix .center, .matrix th.center { text-align: center; }
+.matrix input { width: auto; }
+tr.inactive td { color: var(--muted); }
+.edit-row td { background: var(--paper); }
+.edit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) auto; gap: 12px; align-items: end; padding: 6px 4px; }
+.edit-grid .actions { display: flex; gap: 8px; }
+.facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 10px 0 0; }
+.facts dt { color: var(--muted); font-size: 12px; font-weight: 600; }
+.facts dd { margin: 2px 0 0; font-weight: 600; }

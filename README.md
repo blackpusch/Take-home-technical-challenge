@@ -21,7 +21,8 @@ MVP del Reto 2 de la prueba técnica Fullstack de Ecomfy. Cuando un prospecto ll
 | Los 6 escenarios obligatorios | Implementados y probados (ver [Pruebas](#pruebas)) |
 | Simulación de 500 llamadas | Implementada: `npm run load-test` |
 | Integración con un proveedor real (Twilio, Telnyx) | **Propuesta:** interfaz `TelephonyProvider` lista y diseño del adaptador en [ARCHITECTURE.md](docs/ARCHITECTURE.md#integración-con-un-proveedor-real-twilio-telnyx) |
-| Login de usuarios, tiempo de post-llamada, enrutamiento por habilidades o prioridad | **Mejora futura** (ver [Limitaciones](#limitaciones-conocidas)) |
+| Login con usuarios, roles (administrador, supervisor, usuario agente) y permisos editables | Implementado (ver [Usuarios, roles y permisos](#usuarios-roles-y-permisos)) |
+| Tiempo de post-llamada, enrutamiento por habilidades o prioridad | **Mejora futura** (ver [Limitaciones](#limitaciones-conocidas)) |
 
 ## Ejecutarlo
 
@@ -57,18 +58,36 @@ npm run dev
 - Panel: http://localhost:5173
 - API: http://localhost:3000
 
+### Entrar
+
+Abre el panel y entra con el administrador inicial: **admin@ecomfy.local** / **admin-dev-1234** (se definen con `ADMIN_EMAIL` y `ADMIN_PASSWORD`). Cambia la contraseña en *Mi cuenta* (clic en tu nombre, arriba a la derecha).
+
 ### Demo en 2 minutos (la que sirve para la defensa)
 
 1. **Simulador** → *Crear 3 agentes de ejemplo*.
-2. **Agentes** → *Abrir todas* y pon a los tres en *Disponible*.
+2. **Consolas demo** → *Abrir todas* y pon a los tres en *Disponible*.
 3. **Simulador** → *Simular llamada*. La llamada suena en las tres consolas.
-4. **Agentes** → *Aceptar en todas a la vez*. Una consola gana y las otras dos muestran "Otro agente la tomó primero".
+4. **Consolas demo** → *Aceptar en todas a la vez*. Una consola gana y las otras dos muestran "Otro agente la tomó primero".
 5. **Monitoreo**: la llamada pasa a *En curso*, con el agente ganador, los tiempos y el registro de eventos. Abajo de los indicadores se lee "Asignación única verificada".
 6. Otras pruebas desde el panel:
    - *Enviar cada webhook dos veces* (escenario 5): crea una sola llamada.
    - Simular 10 llamadas con 3 agentes: entran en cola y se reparten.
    - *Colgar como prospecto* en una llamada que está sonando: queda abandonada.
    - Cerrar una consola con una oferta pendiente (escenario 3): la oferta se pierde y la llamada sigue sonando en los demás.
+
+### Usuarios, roles y permisos
+
+En **Usuarios y roles** (solo el administrador) se crean usuarios con correo y contraseña y se les asigna un rol:
+
+| Rol | Qué ve por defecto |
+| --- | --- |
+| **Administrador** | Todo. No se puede editar. |
+| **Supervisor** | Monitoreo y Simulador. |
+| **Usuario (agente)** | *Mi consola*: atiende llamadas como el agente vinculado a su usuario. |
+
+**Cómo se conecta un agente:** el administrador crea un usuario con rol *Usuario (agente)* y le vincula un agente (uno existente o uno nuevo con sus campañas y productos). El agente abre el panel, entra con su correo y contraseña, va a *Mi consola* y se pone en *Disponible*.
+
+Los permisos del supervisor y del agente se editan en la matriz *Permisos por rol*, y aplican al instante. *Gestionar usuarios* y *cambiar permisos* son solo del administrador, porque equivalen a poder darse cualquier otro permiso. Desactivar a un usuario, o cambiarle el rol, el agente o la contraseña, cierra sus sesiones y sus conexiones en tiempo real en el acto.
 
 ## Pruebas
 
@@ -131,18 +150,20 @@ docs/                          diseño, arquitectura, métricas, carga
 
 ## API
 
-Toda la administración usa la cabecera `x-api-key`. Las acciones de agente usan `Authorization: Bearer <token del agente>`: la identidad del agente sale del token, nunca del cuerpo de la petición.
+El panel se autentica con la cookie de sesión del login. Cada ruta exige un permiso; la cabecera `x-api-key` sigue sirviendo para integraciones y scripts (tiene todos los permisos). Las acciones de agente aceptan `Authorization: Bearer <token del agente>` o la sesión del usuario vinculado al agente: la identidad sale de ahí, nunca del cuerpo de la petición.
 
-| Método y ruta | Autenticación | Uso |
+| Método y ruta | Permiso | Uso |
 | --- | --- | --- |
 | `POST /webhooks/:provider` | Firma HMAC (`x-ecomfy-signature`) | Eventos del proveedor: `call.incoming`, `call.hangup`, `call.bridged`, `call.bridge_failed` |
-| `GET / POST /api/agents`, `PATCH /api/agents/:id` | Admin | Listar con estadísticas, crear (devuelve el token una sola vez), editar o cambiar estado |
-| `POST /api/agents/:id/token` | Admin | Emitir un token nuevo (invalida el anterior) |
-| `GET /api/calls`, `GET /api/calls/:id` | Admin | Llamadas; el detalle incluye ofertas y eventos |
-| `GET /api/metrics`, `GET /api/integrity`, `GET /api/events` | Admin | Indicadores, verificación de invariantes y registro de eventos |
-| `POST /api/simulator/calls` | Admin | Simula llamadas entrantes (`count`, `duplicate`) |
-| `POST /api/simulator/calls/:id/hangup` | Admin | Simula que el prospecto cuelga |
-| `POST /api/calls/:id/claim`, `/reject`, `/hangup`; `PATCH /api/me/status` | Agente | Equivalentes REST de los eventos de socket |
+| `POST /api/auth/login`, `/logout`; `GET /api/auth/me`; `POST /api/auth/password` | Público / sesión | Entrar (10 intentos por minuto), salir, quién soy y mis permisos, cambiar mi contraseña |
+| `GET /api/users`, `POST /api/users`, `PATCH /api/users/:id` | `users:manage` | Usuarios: crear, editar rol, agente, contraseña, activar o desactivar |
+| `GET /api/roles`, `PUT /api/roles/:role/permissions` | `users:manage` / `roles:manage` | Matriz de permisos por rol |
+| `GET /api/agents` | `monitor:view`, `consoles:any` o `users:manage` | Agentes con estadísticas |
+| `POST /api/agents`, `PATCH /api/agents/:id` | `agents:manage` | Crear (devuelve el token una sola vez), editar o cambiar estado |
+| `POST /api/agents/:id/token` | `consoles:any` | Token para abrir la consola demo (invalida el anterior; rechazado si el agente tiene usuario) |
+| `GET /api/calls`, `GET /api/calls/:id`, `GET /api/metrics`, `GET /api/integrity`, `GET /api/events` | `monitor:view` | Llamadas, indicadores, invariantes y eventos |
+| `POST /api/simulator/calls`, `POST /api/simulator/calls/:id/hangup` | `simulator:use` | Simular llamadas entrantes y que el prospecto cuelga |
+| `POST /api/calls/:id/claim`, `/reject`, `/hangup`; `PATCH /api/me/status` | Agente (token o `console:own`) | Equivalentes REST de los eventos de socket |
 
 Eventos de socket del agente: `call.claim`, `call.reject`, `call.hangup`, `agent.status` y `offer.delivered`, todos con ack. El servidor emite `agent.sync`, `call.offer`, `call.withdrawn`, `call.updated` y `agent.updated`. El panel recibe `call.updated`, `agent.updated`, `event` y `metrics`.
 
@@ -153,7 +174,9 @@ Todas están en [.env.example](.env.example) con su explicación. Las que import
 | Variable | Por defecto | Para qué |
 | --- | --- | --- |
 | `DATABASE_URL`, `REDIS_URL` | local | Conexiones |
-| `ADMIN_API_KEY`, `WEBHOOK_SECRET` | valores de desarrollo | **Cambiar en producción** |
+| `ADMIN_API_KEY`, `WEBHOOK_SECRET` | valores de desarrollo | **Cambiar en producción** (con `NODE_ENV=production` la API no arranca con ellos, salvo `ALLOW_DEV_DEFAULTS=true`) |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | `admin@ecomfy.local`, `admin-dev-1234` | Primer administrador, creado si no hay usuarios. **Cambiar en producción** |
+| `SESSION_TTL_HOURS`, `COOKIE_SECURE` | 12, `false` | Duración de la sesión; `true` cuando el panel va por HTTPS |
 | `RING_TIMEOUT_MS` | 20000 | Cuánto suena una llamada antes de darse por no contestada |
 | `QUEUE_TIMEOUT_MS` | 60000 | Espera máxima en cola sin agentes |
 | `AGENT_GRACE_MS` | 15000 | Tiempo para reconectarse antes de pasar a desconectado |
@@ -162,6 +185,9 @@ Todas están en [.env.example](.env.example) con su explicación. Las que import
 ## Seguridad
 
 - Webhooks firmados con HMAC-SHA256 y comparación en tiempo constante.
+- Login con contraseñas en scrypt, sesión en cookie `HttpOnly` y `SameSite=Strict` (solo se guarda el hash del token), límite de intentos y respuesta idéntica exista o no el correo.
+- Permisos por rol verificados en cada ruta y en cada conexión de socket; revocación inmediata de sesiones y sockets, y corte periódico de las sesiones vencidas.
+- El WebSocket valida el `Origin` contra `CORS_ORIGIN`.
 - Tokens de agente aleatorios de 192 bits; solo se guarda su hash SHA-256.
 - La identidad del agente sale del token: nadie puede reclamar en nombre de otro.
 - Validación de toda entrada con Zod, límite de tamaño del cuerpo (64 KB), cabeceras de seguridad (helmet), límite de peticiones y CORS restringido.
@@ -169,7 +195,8 @@ Todas están en [.env.example](.env.example) con su explicación. Las que import
 
 ## Limitaciones conocidas
 
-- **La clave de administración está en el frontend** (`VITE_ADMIN_API_KEY`). Solo es aceptable en desarrollo local; en producción el panel usaría login con sesión y permisos por rol.
+- **Sin recuperación de contraseña por correo:** un administrador la restablece desde *Usuarios y roles*.
+- **Sin borrar usuarios:** se desactivan (conserva el historial de quién hizo qué).
 - **Abrir la consola de un agente emite un token nuevo** e invalida el anterior: un mismo agente no puede tener dos consolas con tokens distintos a la vez.
 - **Sin tiempo de post-llamada:** el agente queda disponible apenas cuelga.
 - **Sin prioridad ni habilidades:** la elegibilidad es campaña más producto, y gana el primero.
