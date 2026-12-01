@@ -48,12 +48,66 @@ export interface PermissionInfo {
   adminOnly: boolean;
 }
 
+export interface ApiValidationIssue {
+  path?: Array<string | number>;
+  message?: string;
+}
+
 /** Error de la API con el código que devolvió el backend (por ejemplo, 'last_admin'). */
 export class ApiError extends Error {
-  constructor(public code: string, public status: number) {
+  constructor(
+    public code: string,
+    public status: number,
+    public details?: ApiValidationIssue[],
+    public retryAfterMs?: number,
+  ) {
     super(code);
   }
 }
+
+let sessionEpoch = 0;
+
+export function getSessionEpoch(): number {
+  return sessionEpoch;
+}
+
+export function bumpSessionEpoch(): number {
+  sessionEpoch += 1;
+  return sessionEpoch;
+}
+
+export function parseRetryAfterMs(header: string | null, now = Date.now()): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1000);
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) return Math.max(0, dateMs - now);
+  return undefined;
+}
+
+export function isValidMe(value: unknown): value is Me {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Record<string, unknown>;
+  if (!record.user || typeof record.user !== 'object') return false;
+  const user = record.user as Record<string, unknown>;
+  return (
+    typeof user.id === 'string' &&
+    user.id.length > 0 &&
+    typeof user.name === 'string' &&
+    typeof user.role === 'string' &&
+    Array.isArray(record.permissions)
+  );
+}
+
+export const SECTION_LABELS = {
+  'my-console': 'Mi consola',
+  monitor: 'Monitoreo',
+  agents: 'Consolas demo',
+  simulator: 'Simulador',
+  users: 'Usuarios y roles',
+} as const;
 
 /** Evento que avisa a la app de que la sesión terminó (vencida, revocada o cerrada en otra pestaña). */
 export const SESSION_EXPIRED = 'ecomfy:session-expired';
@@ -144,17 +198,46 @@ export interface Offer {
   connectedAt?: string | null;
 }
 
+export interface CallsPage {
+  items: Call[];
+  total: number;
+  limit?: number;
+  offset?: number;
+}
+
+export function normalizeCallsResponse(res: Call[] | CallsPage): CallsPage {
+  if (Array.isArray(res)) return { items: res, total: res.length };
+  return {
+    items: Array.isArray(res.items) ? res.items : [],
+    total: typeof res.total === 'number' ? res.total : (Array.isArray(res.items) ? res.items.length : 0),
+    limit: res.limit,
+    offset: res.offset,
+  };
+}
+
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const requestEpoch = sessionEpoch;
   const res = await fetch(path, {
     ...init,
     credentials: 'same-origin',
     headers: { 'content-type': 'application/json', ...(init.headers ?? {}) },
   });
-  const body = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== '/api/auth/login') window.dispatchEvent(new Event(SESSION_EXPIRED));
-  if (res.status === 429) throw new ApiError('too_many_requests', 429);
-  if (!res.ok) throw new ApiError(body.error ?? `HTTP ${res.status}`, res.status);
-  return body as T;
+  const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'));
+  if (res.status === 401 && path !== '/api/auth/login' && requestEpoch === sessionEpoch) {
+    window.dispatchEvent(new CustomEvent(SESSION_EXPIRED, { detail: { epoch: requestEpoch } }));
+  }
+  if (res.status === 429) throw new ApiError('too_many_requests', 429, undefined, retryAfterMs);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    const details = Array.isArray(body.details) ? (body.details as ApiValidationIssue[]) : undefined;
+    throw new ApiError(body.error ?? `HTTP ${res.status}`, res.status, details, retryAfterMs);
+  }
+  if (res.status === 204) return undefined as T;
+  try {
+    return (await res.json()) as T;
+  } catch {
+    throw new ApiError('invalid_response', res.status);
+  }
 }
 
 export function monitorSocket(): Socket {
@@ -196,6 +279,7 @@ export const REASON_LABEL: Record<string, string> = {
   agent_not_available: 'No estás disponible',
   call_not_found: 'La llamada no existe',
   agent_on_call: 'Termina tu llamada antes de cambiar de estado',
+  not_your_active_call: 'La llamada ya no está activa en tu consola',
   internal_error: 'Error del servidor; intenta de nuevo',
 };
 
@@ -222,6 +306,7 @@ export const AUTH_ERROR_LABEL: Record<string, string> = {
   unauthorized: 'Tu sesión terminó. Vuelve a entrar.',
   too_many_requests: 'Demasiados intentos. Espera un minuto y vuelve a intentar.',
   invalid_request: 'Revisa los datos: falta algo o tiene un formato inválido.',
+  invalid_response: 'El servidor devolvió una respuesta inesperada. Intenta de nuevo.',
 };
 
 export const errorText = (err: unknown) => {
@@ -262,6 +347,19 @@ export function agentStateLabel(status: AgentStatus, onCall: boolean): string {
 export function fmtTime(iso: string | null | undefined): string {
   if (!iso) return '—';
   return new Date(iso).toLocaleTimeString('es-CO', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+
+export function fmtDateTime(iso: string | null | undefined): string {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleString('es-CO', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
 }
 
 export function fmtPct(value: number | null | undefined): string {

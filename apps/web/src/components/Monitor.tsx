@@ -1,10 +1,19 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
-  apiFetch, AGENT_STATUS_LABEL, agentStateLabel, fmtClock, fmtMs, fmtPct, fmtTime, ms, STATUS_LABEL,
-  type Agent, type Call, type CallStatus, type Integrity, type LoggedEvent, type Metrics,
+  ApiError, apiFetch, AGENT_STATUS_LABEL, agentStateLabel, errorText, fmtClock, fmtMs, fmtPct, fmtTime, ms,
+  SECTION_LABELS, STATUS_LABEL,
+  type Agent, type Call, type Integrity, type LoggedEvent, type Metrics,
 } from '../api';
+import { formatIntegrityMessage, isActiveCallStatus } from '../monitorSync';
+import type { CallTotals } from '../useMonitor';
 
-const ACTIVE: CallStatus[] = ['received', 'queued', 'ringing', 'assigned', 'connected'];
+import { PAGE_SIZE, type useCallsPage } from '../useCallsPage';
+
+type HangupRowState =
+  | { status: 'ending' }
+  | { status: 'verifying' }
+  | { status: 'pending'; message: string }
+  | { status: 'error'; message: string };
 
 /** Recorrido en vivo: cuántas llamadas hay en cada tramo, en el orden en que las recorre una llamada. */
 function Pipeline({ m }: { m: Metrics | null }) {
@@ -60,6 +69,7 @@ function Indicators({ m, integrity }: { m: Metrics | null; integrity: Integrity 
     { label: 'Tasa de respuesta', value: fmtPct(m?.health.answerRate), title: 'Asignadas sobre asignadas + sin respuesta + abandonadas antes de asignarse' },
     { label: 'Carreras perdidas', value: m ? `${m.health.lostRaces}` : '—', title: 'Reclamos rechazados porque otro agente ganó primero' },
   ];
+  const integrityView = formatIntegrityMessage(integrity);
   return (
     <section className="indicators" aria-label="Indicadores">
       <dl>
@@ -70,109 +80,264 @@ function Indicators({ m, integrity }: { m: Metrics | null; integrity: Integrity 
           </div>
         ))}
       </dl>
-      <p className={`integrity ${integrity?.ok === false ? 'integrity-bad' : ''}`} role="status">
-        {integrity === null
-          ? 'Verificando la asignación única…'
-          : integrity.ok
-            ? 'Asignación única verificada: ninguna llamada tiene dos ganadores y ningún agente tiene dos llamadas activas.'
-            : `Falla de integridad: ${integrity.calls_with_multiple_winners} llamadas con más de un ganador, ${integrity.agents_with_multiple_active_calls} agentes con dos llamadas.`}
+      <p
+        className={`integrity ${integrityView.ok === false ? 'integrity-bad' : ''}`}
+        role={integrityView.ok === false ? 'alert' : 'status'}
+      >
+        {integrityView.text}
       </p>
     </section>
   );
 }
 
-function CallsTable({ calls, agents, canSimulate }: { calls: Call[]; agents: Map<string, Agent>; canSimulate: boolean }) {
-  const [filter, setFilter] = useState<'active' | 'all' | 'ended'>('active');
-  const [busy, setBusy] = useState<string | null>(null);
-  const shown = calls.filter((c) => filter === 'all' || (filter === 'active') === ACTIVE.includes(c.status)).slice(0, 100);
+function CallsTable({
+  calls,
+  callTotals,
+  agents,
+  canSimulate,
+  callsPage,
+  onCallSynced,
+}: {
+  calls: Call[];
+  callTotals?: CallTotals | null;
+  agents: Map<string, Agent>;
+  canSimulate: boolean;
+  callsPage?: ReturnType<typeof useCallsPage>;
+  onCallSynced?: (call: Call) => void;
+}) {
+  const [localFilter, setFilter] = useState<'active' | 'all' | 'ended'>('active');
+  const [localPage, setPage] = useState(1);
+  const filter = callsPage?.view.filter ?? localFilter;
+  const page = callsPage?.view.page ?? localPage;
+  const loadingPage = callsPage?.loading ?? false;
+  const failedPage = callsPage?.failed;
+  const [hangupStates, setHangupStates] = useState<Record<string, HangupRowState>>({});
+
+  const filtered = useMemo(
+    () => calls.filter((c) => filter === 'all' || (filter === 'active') === isActiveCallStatus(c.status)),
+    [calls, filter],
+  );
+  const total = callsPage?.view.total ?? Math.max(filtered.length, callTotals?.[filter] ?? 0);
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const startIndex = (safePage - 1) * PAGE_SIZE;
+  const shown = callsPage ? calls : filtered.slice(startIndex, startIndex + PAGE_SIZE);
   const now = new Date().toISOString();
 
-  const hangup = async (id: string) => {
-    setBusy(id);
+  useEffect(() => {
+    if (!callsPage && page > totalPages) setPage(totalPages);
+  }, [page, totalPages, callsPage]);
+
+  const setRowState = (id: string, next: HangupRowState | null) => {
+    setHangupStates((prev) => {
+      const copy = { ...prev };
+      if (next === null) delete copy[id];
+      else copy[id] = next;
+      return copy;
+    });
+  };
+
+  const verifyCallStatus = async (id: string, fromError = false) => {
+    setRowState(id, { status: 'verifying' });
     try {
-      await apiFetch(`/api/simulator/calls/${id}/hangup`, { method: 'POST' });
-    } finally {
-      setBusy(null);
+      const detail = await apiFetch<{ call: Call }>(`/api/calls/${id}`);
+      onCallSynced?.(detail.call);
+      if (!isActiveCallStatus(detail.call.status)) {
+        setRowState(id, null);
+      } else {
+        setRowState(id, {
+          status: 'error',
+          message: fromError
+            ? 'No se pudo colgar la llamada. Sigue activa; puedes reintentar.'
+            : 'La llamada sigue activa en el servidor.',
+        });
+      }
+    } catch {
+      setRowState(id, {
+        status: 'pending',
+        message: 'Resultado pendiente: no se pudo confirmar si la llamada terminó. Verifica el estado antes de repetir.',
+      });
     }
   };
+
+  const hangup = async (id: string) => {
+    const current = hangupStates[id];
+    if (current?.status === 'ending' || current?.status === 'verifying') return;
+    setRowState(id, { status: 'ending' });
+    try {
+      await apiFetch(`/api/simulator/calls/${id}/hangup`, { method: 'POST' });
+      setRowState(id, null);
+    } catch (err) {
+      if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        setRowState(id, { status: 'error', message: `No se pudo colgar: ${errorText(err)}` });
+        return;
+      }
+      // Error de red o 5xx: consultamos el estado real en el servidor antes de ofrecer reintentar.
+      await verifyCallStatus(id, true);
+    }
+  };
+
+  const goToPage = (nextPage: number, nextFilter = filter) => {
+    if (callsPage) return callsPage.request(nextFilter, nextPage);
+    setFilter(nextFilter);
+    setPage(nextPage);
+  };
+
+  const emptyMessage = (() => {
+    if (filter === 'active') {
+      return canSimulate
+        ? `No hay llamadas activas. Simula una entrada desde la pestaña ${SECTION_LABELS.simulator}.`
+        : 'No hay llamadas activas en este momento.';
+    }
+    if (filter === 'ended') return 'Todavía no hay llamadas terminadas.';
+    return canSimulate
+      ? `Todavía no hay llamadas. Simula una entrada desde la pestaña ${SECTION_LABELS.simulator}.`
+      : 'Todavía no hay llamadas.';
+  })();
+
+  const filterLabel = { active: 'activas', ended: 'terminadas', all: 'en total' }[filter];
+  const rangeStart = total === 0 ? 0 : startIndex + 1;
+  const rangeEnd = total === 0 ? 0 : Math.min(startIndex + shown.length, total);
 
   return (
     <section className="panel calls" aria-labelledby="calls-title">
       <header className="panel-head">
-        <h2 id="calls-title">Llamadas</h2>
+        <div>
+          <h2 id="calls-title">Llamadas</h2>
+          {shown.length > 0 && (
+            <p className="sub">
+              Mostrando {rangeStart}–{rangeEnd} de {total} {filterLabel}
+            </p>
+          )}
+        </div>
         <div className="segmented" role="group" aria-label="Filtrar llamadas">
           {(['active', 'ended', 'all'] as const).map((f) => (
-            <button key={f} aria-pressed={filter === f} onClick={() => setFilter(f)}>
+            <button
+              key={f}
+              aria-pressed={filter === f}
+              onClick={() => {
+                void goToPage(1, f);
+              }}
+            >
               {{ active: 'Activas', ended: 'Terminadas', all: 'Todas' }[f]}
+              {callTotals ? ` (${callTotals[f]})` : ''}
             </button>
           ))}
         </div>
       </header>
-      {shown.length === 0 ? (
-        <p className="empty">
-          {filter === 'active' ? 'No hay llamadas activas. Simula una entrada desde la pestaña Simulador.' : 'Todavía no hay llamadas.'}
+      {failedPage && (
+        <p className="feedback feedback-bad" role="alert">
+          No se pudo cargar la página {failedPage.page} de llamadas.
+          {' '}<button onClick={() => void goToPage(failedPage.page, failedPage.filter)}>Reintentar</button>
         </p>
+      )}
+      {shown.length === 0 ? (
+        <p className="empty">{loadingPage ? 'Cargando llamadas…' : callsPage?.failed ? 'Página no disponible.' : emptyMessage}</p>
       ) : (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Llamada</th>
-                <th>Campaña y producto</th>
-                <th>Entró</th>
-                <th>Estado</th>
-                <th>Agente</th>
-                <th className="num" title="Tiempo con el agente: desde que el proveedor conectó la voz (o desde la asignación, si aún no conecta) hasta que colgaron">
-                  Duración
-                </th>
-                <th className="num">Hasta asignación</th>
-                <th className="num">Timbró</th>
-                <th className="num">Conexión proveedor</th>
-                <th><span className="sr-only">Acciones</span></th>
-              </tr>
-            </thead>
-            <tbody>
-              {shown.map((c) => {
-                const ringEnd = c.assigned_at ?? c.ended_at ?? (c.status === 'ringing' ? now : null);
-                const live = c.status === 'assigned' || c.status === 'connected';
-                const talkStart = c.connected_at ?? c.assigned_at;
-                const talkEnd = c.ended_at ?? (live ? now : null);
-                return (
-                  <tr key={c.id}>
-                    <td>
-                      <code title={c.id}>{c.id.slice(0, 8)}</code>
-                      <span className="sub">{c.from_number}</span>
-                    </td>
-                    <td>{c.campaign}<span className="sub">{c.product}</span></td>
-                    <td className="num">{fmtTime(c.received_at)}</td>
-                    <td>
-                      <span className={`badge badge-${c.status}`}>{STATUS_LABEL[c.status]}</span>
-                      {c.end_reason && <span className="sub">{c.end_reason.replaceAll('_', ' ')}</span>}
-                    </td>
-                    <td>{c.winner_agent_id ? agents.get(c.winner_agent_id)?.name ?? c.winner_agent_id.slice(0, 8) : '—'}</td>
-                    <td className={`num ${live ? 'live-timer' : ''}`}>{talkStart ? fmtClock(ms(talkStart, talkEnd)) : '—'}</td>
-                    <td className="num">{fmtMs(ms(c.received_at, c.assigned_at))}</td>
-                    <td className="num">{fmtMs(ms(c.ringing_at, ringEnd))}</td>
-                    <td className="num">{fmtMs(ms(c.assigned_at, c.connected_at))}</td>
-                    <td>
-                      {canSimulate && ACTIVE.includes(c.status) && (
-                        <button className="link" disabled={busy === c.id} onClick={() => void hangup(c.id)}>
-                          Colgar como prospecto
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Llamada</th>
+                  <th>Campaña y producto</th>
+                  <th>Entró</th>
+                  <th>Estado</th>
+                  <th>Agente</th>
+                  <th className="num" title="Tiempo con el agente: desde que el proveedor conectó la voz (o desde la asignación, si aún no conecta) hasta que colgaron">
+                    Duración
+                  </th>
+                  <th className="num">Hasta asignación</th>
+                  <th className="num">Timbró</th>
+                  <th className="num">Conexión proveedor</th>
+                  <th><span className="sr-only">Acciones</span></th>
+                </tr>
+              </thead>
+              <tbody>
+                {shown.map((c) => {
+                  const ringEnd = c.assigned_at ?? c.ended_at ?? (c.status === 'ringing' ? now : null);
+                  const live = c.status === 'assigned' || c.status === 'connected';
+                  const talkStart = c.connected_at ?? c.assigned_at;
+                  const talkEnd = c.ended_at ?? (live ? now : null);
+                  const rowHangup = hangupStates[c.id];
+                  const activeCall = isActiveCallStatus(c.status);
+                  return (
+                    <tr key={c.id}>
+                      <td>
+                        <code title={c.id}>{c.id.slice(0, 8)}</code>
+                        <span className="sub">{c.from_number}</span>
+                      </td>
+                      <td>{c.campaign}<span className="sub">{c.product}</span></td>
+                      <td className="num">{fmtTime(c.received_at)}</td>
+                      <td>
+                        <span className={`badge badge-${c.status}`}>{STATUS_LABEL[c.status]}</span>
+                        {c.end_reason && <span className="sub">{c.end_reason.replaceAll('_', ' ')}</span>}
+                      </td>
+                      <td>{c.winner_agent_id ? agents.get(c.winner_agent_id)?.name ?? c.winner_agent_id.slice(0, 8) : '—'}</td>
+                      <td className={`num ${live ? 'live-timer' : ''}`}>{talkStart ? fmtClock(ms(talkStart, talkEnd)) : '—'}</td>
+                      <td className="num">{fmtMs(ms(c.received_at, c.assigned_at))}</td>
+                      <td className="num">{fmtMs(ms(c.ringing_at, ringEnd))}</td>
+                      <td className="num">{fmtMs(ms(c.assigned_at, c.connected_at))}</td>
+                      <td>
+                        {canSimulate && activeCall && (
+                          <div className="row-action">
+                            {rowHangup?.status === 'pending' ? (
+                              <button className="link" onClick={() => void verifyCallStatus(c.id)}>
+                                Verificar estado
+                              </button>
+                            ) : (
+                              <button
+                                className="link"
+                                disabled={rowHangup?.status === 'ending' || rowHangup?.status === 'verifying'}
+                                onClick={() => void hangup(c.id)}
+                              >
+                                {rowHangup?.status === 'ending'
+                                  ? 'Finalizando…'
+                                  : rowHangup?.status === 'verifying'
+                                    ? 'Verificando…'
+                                    : 'Colgar como prospecto'}
+                              </button>
+                            )}
+                            {(rowHangup?.status === 'error' || rowHangup?.status === 'pending') && (
+                              <span className="row-feedback" role="alert">{rowHangup.message}</span>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {totalPages > 1 && (
+            <nav className="pagination" aria-label="Paginación de llamadas">
+              <button
+                type="button"
+                disabled={safePage <= 1 || loadingPage}
+                onClick={() => void goToPage(safePage - 1)}
+              >
+                Anterior
+              </button>
+              <span className="pagination-info">
+                Página {safePage} de {totalPages} · {total} {filterLabel}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages || loadingPage}
+                onClick={() => void goToPage(safePage + 1)}
+              >
+                Siguiente
+              </button>
+            </nav>
+          )}
+        </>
       )}
     </section>
   );
 }
 
-function AgentsTable({ agents }: { agents: Agent[] }) {
+function AgentsTable({ agents, canCreateAgents }: { agents: Agent[]; canCreateAgents: boolean }) {
   // El panel se vuelve a dibujar cada segundo (useMonitor), así que el contador avanza solo.
   const now = Date.now();
   return (
@@ -181,7 +346,11 @@ function AgentsTable({ agents }: { agents: Agent[] }) {
         <h2 id="agents-title">Agentes</h2>
       </header>
       {agents.length === 0 ? (
-        <p className="empty">No hay agentes. Créalos en la pestaña Simulador.</p>
+        <p className="empty">
+          {canCreateAgents
+            ? `No hay agentes. Créalos en la pestaña ${SECTION_LABELS.simulator}.`
+            : 'No hay agentes registrados.'}
+        </p>
       ) : (
         <div className="table-wrap">
           <table>
@@ -274,7 +443,7 @@ function EventLog({ events, agents }: { events: LoggedEvent[]; agents: Map<strin
             .map(([k, v]) => `${k}: ${typeof v === 'number' ? Math.round(v) : String(v)}`)
             .join(', ');
           return (
-            <li key={`${e.at}-${i}`} className={`ev ev-${e.type.split('.')[0]}`}>
+            <li key={e.id !== undefined ? `ev-${e.id}` : `${e.at}-${i}`} className={`ev ev-${e.type.split('.')[0]}`}>
               <time>{fmtTime(e.at)}</time>
               <span className="ev-type">{EVENT_LABEL[e.type] ?? e.type}</span>
               <span className="ev-meta">
@@ -292,15 +461,23 @@ function EventLog({ events, agents }: { events: LoggedEvent[]; agents: Map<strin
 
 export function Monitor(props: {
   calls: Map<string, Call>;
+  callTotals?: CallTotals | null;
   agents: Map<string, Agent>;
   metrics: Metrics | null;
   events: LoggedEvent[];
   integrity: Integrity | null;
   canSimulate?: boolean;
+  canManageAgents?: boolean;
+  callsPage?: ReturnType<typeof useCallsPage>;
+  upsertCall?: (call: Call) => void;
 }) {
+  const serverOrdered = Boolean(props.callsPage);
   const calls = useMemo(
-    () => [...props.calls.values()].sort((a, b) => b.received_at.localeCompare(a.received_at)),
-    [props.calls],
+    () => {
+      const rows = [...props.calls.values()];
+      return serverOrdered ? rows : rows.sort((a, b) => b.received_at.localeCompare(a.received_at));
+    },
+    [props.calls, serverOrdered],
   );
   const agents = useMemo(() => [...props.agents.values()].sort((a, b) => a.name.localeCompare(b.name)), [props.agents]);
   return (
@@ -308,8 +485,15 @@ export function Monitor(props: {
       <Pipeline m={props.metrics} />
       <Indicators m={props.metrics} integrity={props.integrity} />
       <div className="monitor-grid">
-        <CallsTable calls={calls} agents={props.agents} canSimulate={!!props.canSimulate} />
-        <AgentsTable agents={agents} />
+        <CallsTable
+          calls={calls}
+          callTotals={props.callTotals}
+          agents={props.agents}
+          canSimulate={!!props.canSimulate}
+          callsPage={props.callsPage}
+          onCallSynced={props.upsertCall}
+        />
+        <AgentsTable agents={agents} canCreateAgents={!!props.canSimulate && !!props.canManageAgents} />
         <EventLog events={props.events} agents={props.agents} />
       </div>
     </div>

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
-  apiFetch, errorText, fmtTime, type Agent, type Me, type Permission, type PermissionInfo, type RoleRow, type UserRow,
+  apiFetch, errorText, fmtDateTime, type Agent, type Me, type Permission, type PermissionInfo, type RoleRow, type UserRow,
 } from '../api';
 
 const splitTags = (value: string) => value.split(',').map((v) => v.trim()).filter(Boolean);
@@ -27,7 +27,10 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
   const [form, setForm] = useState<UserForm>(EMPTY);
   const [editing, setEditing] = useState<string | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [savingRole, setSavingRole] = useState<string | null>(null);
+  const [unconfirmedRoles, setUnconfirmedRoles] = useState<Set<string>>(() => new Set());
 
   const load = useCallback(async () => {
     const [u, a, r] = await Promise.all([
@@ -41,9 +44,24 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
     setCatalog(r.permissions);
   }, []);
 
-  useEffect(() => {
-    void load().catch((err) => setMessage({ ok: false, text: errorText(err) }));
+  const refreshList = useCallback(async (): Promise<boolean> => {
+    setRefreshing(true);
+    try {
+      await load();
+      setRefreshError(null);
+      setUnconfirmedRoles(new Set());
+      return true;
+    } catch (err) {
+      setRefreshError(`No se pudo actualizar la lista de usuarios: ${errorText(err)}`);
+      return false;
+    } finally {
+      setRefreshing(false);
+    }
   }, [load]);
+
+  useEffect(() => {
+    void refreshList();
+  }, [refreshList]);
 
   const linked = new Set(users.map((u) => u.agent_id).filter(Boolean));
   const freeAgents = agents.filter((a) => !linked.has(a.id));
@@ -63,36 +81,48 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
         method: 'POST',
         body: JSON.stringify({ name: form.name, email: form.email, password: form.password, role: form.role, ...agentFields }),
       });
-      setMessage({ ok: true, text: `Usuario ${form.email} creado. Ya puede entrar con su correo y contraseña.` });
-      setForm({ ...EMPTY, agent: canManageAgents ? 'new' : '' });
-      await load();
     } catch (err) {
       setMessage({ ok: false, text: errorText(err) });
+      return;
     }
+    setMessage({ ok: true, text: `Usuario ${form.email} creado. Ya puede entrar con su correo y contraseña.` });
+    setForm({ ...EMPTY, agent: canManageAgents ? 'new' : '' });
+    await refreshList();
   };
 
   const update = async (id: string, patch: Record<string, unknown>, done: string) => {
     setMessage(null);
     try {
       await apiFetch(`/api/users/${id}`, { method: 'PATCH', body: JSON.stringify(patch) });
-      setMessage({ ok: true, text: done });
-      setEditing(null);
-      await load();
     } catch (err) {
       setMessage({ ok: false, text: errorText(err) });
+      return;
     }
+    setMessage({ ok: true, text: done });
+    setEditing(null);
+    await refreshList();
   };
 
   const toggleRolePermission = async (role: RoleRow, perm: Permission) => {
+    if (unconfirmedRoles.has(role.key)) return;
     const next = role.permissions.includes(perm) ? role.permissions.filter((p) => p !== perm) : [...role.permissions, perm];
     setMessage(null);
     // La matriz queda bloqueada hasta recargar: dos clics rápidos no se pisan con una lista vieja.
     setSavingRole(role.key);
     try {
       await apiFetch(`/api/roles/${role.key}/permissions`, { method: 'PUT', body: JSON.stringify({ permissions: next }) });
-      await load();
     } catch (err) {
       setMessage({ ok: false, text: errorText(err) });
+      setSavingRole(null);
+      return;
+    }
+    // Aplicamos el cambio confirmado en memoria y mantenemos bloqueado el rol si falla la recarga.
+    setRoles((prev) => prev.map((r) => (r.key === role.key ? { ...r, permissions: next } : r)));
+    try {
+      const ok = await refreshList();
+      if (!ok) {
+        setUnconfirmedRoles((prev) => new Set(prev).add(role.key));
+      }
     } finally {
       setSavingRole(null);
     }
@@ -108,7 +138,15 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
 
   return (
     <div className="users-view">
-      {message && <p className={`feedback ${message.ok ? 'feedback-ok' : 'feedback-bad'} banner`} role="status">{message.text}</p>}
+      {message && <p className={`feedback ${message.ok ? 'feedback-ok' : 'feedback-bad'} banner`} role={message.ok ? 'status' : 'alert'}>{message.text}</p>}
+      {refreshError && (
+        <p className="feedback feedback-bad banner" role="alert">
+          {refreshError}{' '}
+          <button type="button" disabled={refreshing} onClick={() => void refreshList()}>
+            {refreshing ? 'Actualizando…' : 'Reintentar'}
+          </button>
+        </p>
+      )}
 
       <section className="panel" aria-labelledby="users-title">
         <header className="panel-head"><h2 id="users-title">Usuarios</h2></header>
@@ -193,7 +231,7 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
                         type="checkbox"
                         aria-label={`${p.label}: ${r.label}`}
                         checked={r.permissions.includes(p.key)}
-                        disabled={!canManageRoles || r.locked || p.adminOnly || savingRole !== null}
+                        disabled={!canManageRoles || r.locked || p.adminOnly || savingRole !== null || unconfirmedRoles.has(r.key)}
                         onChange={() => void toggleRolePermission(r, p.key)}
                       />
                     </td>
@@ -208,6 +246,75 @@ export function Users({ me, canManageAgents, canManageRoles }: { me: Me; canMana
   );
 }
 
+function UserEditRow(props: {
+  user: UserRow;
+  self: boolean;
+  roles: RoleRow[];
+  agents: Agent[];
+  onSave: (patch: Record<string, unknown>, done: string) => void;
+}) {
+  const { user: u } = props;
+  const [role, setRole] = useState(u.role);
+  const [agent, setAgent] = useState(u.agent_id ?? '');
+  const [password, setPassword] = useState('');
+
+  // Si los datos vigentes del usuario cambian mientras está abierta la fila, se sincronizan y se limpia la contraseña.
+  useEffect(() => {
+    setRole(u.role);
+    setAgent(u.agent_id ?? '');
+    setPassword('');
+  }, [u.id, u.role, u.agent_id]);
+
+  return (
+    <tr className="edit-row">
+      <td colSpan={6}>
+        <div className="edit-grid">
+          <label>Rol
+            <select value={role} disabled={props.self} onChange={(e) => setRole(e.target.value)}>
+              {props.roles.map((r) => <option key={r.key} value={r.key}>{r.label}</option>)}
+            </select>
+          </label>
+          <label>Agente vinculado
+            <select value={agent} onChange={(e) => setAgent(e.target.value)}>
+              <option value="">Sin agente</option>
+              {props.agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select>
+          </label>
+          <div className="actions">
+            <button
+              className="primary"
+              onClick={() => props.onSave({ role, agentId: agent || null }, `Se actualizó a ${u.name}. Sus sesiones se cerraron si cambió el rol o el agente.`)}
+            >Guardar</button>
+          </div>
+          {!props.self && (
+            <>
+              <label>Nueva contraseña
+                <input type="password" autoComplete="new-password" minLength={8} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Mínimo 8 caracteres" />
+              </label>
+              <div className="actions">
+                <button
+                  disabled={password.length < 8}
+                  onClick={() => {
+                    const nextPassword = password;
+                    setPassword('');
+                    props.onSave({ password: nextPassword }, `Contraseña de ${u.name} cambiada; sus sesiones se cerraron.`);
+                  }}
+                >
+                  Restablecer contraseña
+                </button>
+                <button
+                  className={u.active ? 'danger' : undefined}
+                  onClick={() => props.onSave({ active: !u.active }, u.active ? `${u.name} quedó desactivado y se cerraron sus sesiones.` : `${u.name} quedó activo.`)}
+                >{u.active ? 'Desactivar' : 'Activar'}</button>
+              </div>
+            </>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+}
+
 function UserRowView(props: {
   user: UserRow;
   self: boolean;
@@ -219,9 +326,6 @@ function UserRowView(props: {
   onSave: (patch: Record<string, unknown>, done: string) => void;
 }) {
   const { user: u } = props;
-  const [role, setRole] = useState(u.role);
-  const [agent, setAgent] = useState(u.agent_id ?? '');
-  const [password, setPassword] = useState('');
 
   return (
     <>
@@ -230,51 +334,19 @@ function UserRowView(props: {
         <td>{u.role_label}</td>
         <td>{u.agent_name ?? '—'}</td>
         <td>{u.active ? 'Activo' : 'Desactivado'}</td>
-        <td className="num">{u.last_login_at ? fmtTime(u.last_login_at) : 'Nunca'}</td>
+        <td className="num">{u.last_login_at ? fmtDateTime(u.last_login_at) : 'Nunca'}</td>
         <td className="nowrap">
           {!props.readOnly && <button className="link" onClick={props.onEdit}>{props.editing ? 'Cerrar' : 'Editar'}</button>}
         </td>
       </tr>
       {props.editing && (
-        <tr className="edit-row">
-          <td colSpan={6}>
-            <div className="edit-grid">
-              <label>Rol
-                <select value={role} disabled={props.self} onChange={(e) => setRole(e.target.value)}>
-                  {props.roles.map((r) => <option key={r.key} value={r.key}>{r.label}</option>)}
-                </select>
-              </label>
-              <label>Agente vinculado
-                <select value={agent} onChange={(e) => setAgent(e.target.value)}>
-                  <option value="">Sin agente</option>
-                  {props.agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                </select>
-              </label>
-              <div className="actions">
-                <button
-                  className="primary"
-                  onClick={() => props.onSave({ role, agentId: agent || null }, `Se actualizó a ${u.name}. Sus sesiones se cerraron si cambió el rol o el agente.`)}
-                >Guardar</button>
-              </div>
-              {!props.self && (
-                <>
-                  <label>Nueva contraseña
-                    <input type="password" autoComplete="new-password" minLength={8} value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Mínimo 8 caracteres" />
-                  </label>
-                  <div className="actions">
-                    <button disabled={password.length < 8} onClick={() => props.onSave({ password }, `Contraseña de ${u.name} cambiada; sus sesiones se cerraron.`)}>
-                      Restablecer contraseña
-                    </button>
-                    <button
-                      className={u.active ? 'danger' : undefined}
-                      onClick={() => props.onSave({ active: !u.active }, u.active ? `${u.name} quedó desactivado y se cerraron sus sesiones.` : `${u.name} quedó activo.`)}
-                    >{u.active ? 'Desactivar' : 'Activar'}</button>
-                  </div>
-                </>
-              )}
-            </div>
-          </td>
-        </tr>
+        <UserEditRow
+          user={u}
+          self={props.self}
+          roles={props.roles}
+          agents={props.agents}
+          onSave={props.onSave}
+        />
       )}
     </>
   );

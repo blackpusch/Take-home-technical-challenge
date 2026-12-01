@@ -33,7 +33,7 @@ export function Login({ onLogin, notice }: { onLogin: (email: string, password: 
         <h1>Iniciar sesión</h1>
         {notice && <p className="feedback feedback-bad" role="status">{notice}</p>}
         <label>Correo
-          <input type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required autoFocus />
+          <input type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} required />
         </label>
         <label>Contraseña
           <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
