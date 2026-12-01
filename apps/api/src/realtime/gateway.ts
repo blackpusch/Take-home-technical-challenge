@@ -35,6 +35,9 @@ interface Deps {
 
 type Ack = (res: unknown) => void;
 
+/** Cada cuánto se revisa que las sesiones de los sockets sigan vigentes. */
+const SESSION_CHECK_MS = 30_000;
+
 /** Vista pública de la llamada que recibe un agente. No expone datos internos. */
 function offerView(call: CallRow) {
   return {
@@ -60,6 +63,7 @@ export class Gateway {
   io: Server;
   private graceTimers = new Map<string, NodeJS.Timeout>();
   private heartbeat?: NodeJS.Timeout;
+  private sessionCheck?: NodeJS.Timeout;
   private metricsTimer?: NodeJS.Timeout;
   private unsubscribe: Array<() => void> = [];
   private subClient?: Redis;
@@ -69,10 +73,17 @@ export class Gateway {
   private closing = false;
 
   constructor(httpServer: HttpServer, private d: Deps) {
+    const origins = d.config.CORS_ORIGIN.split(',').map((o) => o.trim());
     this.io = new Server(httpServer, {
-      cors: { origin: d.config.CORS_ORIGIN.split(',') },
+      cors: { origin: origins },
       pingInterval: 5_000,
       pingTimeout: 5_000,
+      // La opción cors no se aplica al transporte WebSocket: el navegador siempre envía Origin,
+      // así que se valida aquí. Los clientes de servidor (pruebas, script de carga) no lo envían.
+      allowRequest: (req, callback) => {
+        const origin = req.headers.origin;
+        callback(null, !origin || origins.includes(origin));
+      },
     });
     this.pubClient = d.redis.duplicate();
     this.subClient = d.redis.duplicate();
@@ -82,6 +93,7 @@ export class Gateway {
       this.track(this.onConnection(socket).catch((err) => this.d.log.error({ err }, 'connection handler failed'))));
     this.subscribeToBus();
     this.heartbeat = setInterval(() => void this.beat(), Math.max(1_000, Math.floor(d.config.PRESENCE_TTL_MS / 3)));
+    this.sessionCheck = setInterval(() => this.track(this.dropExpiredSessions()), SESSION_CHECK_MS);
   }
 
   /** Registra trabajo de un socket para que el apagado lo espere. */
@@ -103,6 +115,7 @@ export class Gateway {
     if (session?.kind === 'user') {
       socket.data.userId = session.user.id;
       socket.data.userRole = session.user.role;
+      socket.data.sessionId = session.sessionId;
     }
     if (auth.role === 'monitor') {
       socket.data.role = 'monitor';
@@ -142,6 +155,7 @@ export class Gateway {
     // Salas para revocar de una vez, en esta y en las demás instancias (adaptador de Redis):
     // por usuario (sesiones cerradas), por rol (permisos cambiados) y por token de agente (token rotado).
     if (socket.data.userId) await socket.join(`user:${socket.data.userId}`);
+    if (socket.data.sessionId) await socket.join(`session:${socket.data.sessionId}`);
     if (socket.data.via === 'session' && socket.data.userRole) await socket.join(`role:${socket.data.userRole}`);
     if (socket.data.via === 'token') await socket.join(`agent-token:${socket.data.agentId}`);
     if (socket.data.role === 'monitor') {
@@ -256,6 +270,9 @@ export class Gateway {
       bus.on('user.sessions_revoked', ({ userId }) => {
         this.io.in(`user:${userId}`).disconnectSockets(true);
       }),
+      bus.on('session.revoked', ({ sessionId }) => {
+        this.io.in(`session:${sessionId}`).disconnectSockets(true);
+      }),
       bus.on('role.updated', ({ role }) => {
         // Se reconectan y se vuelven a autorizar con los permisos nuevos del rol.
         this.io.in(`role:${role}`).disconnectSockets(true);
@@ -284,6 +301,25 @@ export class Gateway {
     }, 500);
   }
 
+  /**
+   * Corta los sockets de esta instancia cuya sesión venció o ya no existe. La revocación inmediata
+   * llega por el bus; esto cubre el vencimiento por tiempo y cualquier aviso perdido.
+   */
+  private async dropExpiredSessions() {
+    if (this.closing) return;
+    const bySession = new Map<string, Socket[]>();
+    for (const s of this.io.of('/').sockets.values()) {
+      if (s.data.via !== 'session' || !s.data.sessionId) continue;
+      bySession.set(s.data.sessionId, [...(bySession.get(s.data.sessionId) ?? []), s]);
+    }
+    try {
+      const valid = await this.d.auth.validSessions([...bySession.keys()]);
+      for (const [id, sockets] of bySession) if (!valid.has(id)) for (const s of sockets) s.disconnect(true);
+    } catch (err) {
+      this.d.log.warn({ err }, 'session check failed');
+    }
+  }
+
   /** Renueva en Redis el latido de los sockets de agentes conectados a esta instancia. */
   private async beat() {
     const entries: Array<{ agentId: string; socketId: string }> = [];
@@ -298,6 +334,7 @@ export class Gateway {
     for (const off of this.unsubscribe) off();
     for (const t of this.graceTimers.values()) clearTimeout(t);
     if (this.heartbeat) clearInterval(this.heartbeat);
+    if (this.sessionCheck) clearInterval(this.sessionCheck);
     if (this.metricsTimer) clearTimeout(this.metricsTimer);
     await new Promise<void>((resolve) => this.io.close(() => resolve()));
     // io.close() desconecta los sockets pero no espera a sus manejadores: se esperan aquí.

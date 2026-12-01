@@ -12,8 +12,10 @@ export interface BusEvents {
   'offer.withdrawn': { callId: string; agentIds: string[]; reason: 'taken' | 'cancelled' | 'expired' | 'agent_busy' };
   'agent.updated': { agent: AgentRow };
   'agent.token_rotated': { agentId: string };
-  /** Se cerraron las sesiones de un usuario (desactivado, cambio de rol o de contraseña, logout). */
+  /** Se cerraron todas las sesiones de un usuario (desactivado, cambio de rol, de agente o de contraseña). */
   'user.sessions_revoked': { userId: string };
+  /** Se cerró una sesión concreta (logout). */
+  'session.revoked': { sessionId: string };
   /** Cambiaron los permisos de un rol: los sockets de ese rol se vuelven a autorizar. */
   'role.updated': { role: string };
   'event.logged': { callId: string | null; agentId: string | null; type: string; payload: Record<string, unknown>; at: string };

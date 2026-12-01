@@ -22,6 +22,8 @@ const schema = z.object({
   SESSION_TTL_HOURS: z.coerce.number().positive().default(12),
   /** Marca la cookie de sesión como Secure. Actívalo cuando el panel se sirva por HTTPS. */
   COOKIE_SECURE: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
+  /** Permite arrancar en producción con los secretos por defecto (solo para la demo local con Docker). */
+  ALLOW_DEV_DEFAULTS: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
 
   // Ciclo de vida (ver docs/DESIGN.md).
   RING_TIMEOUT_MS: z.coerce.number().int().positive().default(20_000),
@@ -40,6 +42,20 @@ const schema = z.object({
 
 export type Config = z.infer<typeof schema>;
 
+const DEV_DEFAULTS = {
+  ADMIN_API_KEY: 'dev-admin-key-change-me',
+  WEBHOOK_SECRET: 'dev-webhook-secret-change-me',
+  ADMIN_PASSWORD: 'admin-dev-1234',
+} as const;
+
 export function loadConfig(overrides: Partial<Record<keyof Config, unknown>> = {}): Config {
-  return schema.parse({ ...process.env, ...overrides });
+  const config = schema.parse({ ...process.env, ...overrides });
+  // En producción, un secreto por defecto es público (está en el repositorio): no se arranca.
+  if (config.NODE_ENV === 'production' && !config.ALLOW_DEV_DEFAULTS) {
+    const insecure = (Object.keys(DEV_DEFAULTS) as Array<keyof typeof DEV_DEFAULTS>).filter((k) => config[k] === DEV_DEFAULTS[k]);
+    if (insecure.length) {
+      throw new Error(`Refusing to start in production with default secrets: ${insecure.join(', ')}. Set them, or ALLOW_DEV_DEFAULTS=true for a local demo.`);
+    }
+  }
+  return config;
 }

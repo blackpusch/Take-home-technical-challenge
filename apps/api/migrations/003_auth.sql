@@ -30,7 +30,9 @@ CREATE TABLE users (
   password_hash text NOT NULL,
   role          text NOT NULL REFERENCES roles(key),
   -- Un usuario vinculado a un agente atiende llamadas como ese agente (uno a uno).
-  agent_id      uuid UNIQUE REFERENCES agents(id) ON DELETE SET NULL,
+  -- RESTRICT: un agente con usuario no se puede borrar sin antes desvincularlo (si no, el usuario
+  -- agente quedaría sin agente).
+  agent_id      uuid UNIQUE REFERENCES agents(id) ON DELETE RESTRICT,
   active        boolean NOT NULL DEFAULT true,
   created_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
   last_login_at timestamptz

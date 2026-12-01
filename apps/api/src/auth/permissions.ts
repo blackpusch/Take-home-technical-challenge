@@ -13,17 +13,18 @@ export type Permission = keyof typeof PERMISSIONS;
 export const ALL_PERMISSIONS = Object.keys(PERMISSIONS) as Permission[];
 
 /**
- * Permisos que solo tiene el rol bloqueado (admin) y no se pueden asignar a otro rol:
- * quien cambia permisos podría darse cualquier otro, así que equivale a ser admin.
+ * Permisos que solo tiene el rol bloqueado (admin) y no se pueden asignar a otro rol, porque
+ * equivalen a ser admin: quien cambia permisos podría darse cualquier otro, y quien gestiona
+ * usuarios podría cambiarle la contraseña a otro usuario y entrar como él.
  */
-export const ADMIN_ONLY: readonly Permission[] = ['roles:manage'];
+export const ADMIN_ONLY: readonly Permission[] = ['roles:manage', 'users:manage'];
 
 export const isPermission = (value: string): value is Permission => value in PERMISSIONS;
 
 /** Quién hace la petición: un usuario con sesión o una integración con la API key (sistema). */
 export type Principal =
   | { kind: 'system'; permissions: ReadonlySet<Permission> }
-  | { kind: 'user'; user: SessionUser; permissions: ReadonlySet<Permission> };
+  | { kind: 'user'; user: SessionUser; sessionId: string; permissions: ReadonlySet<Permission> };
 
 export interface SessionUser {
   id: string;

@@ -78,8 +78,20 @@ export class AuthService {
     return principal?.kind === 'user' ? { token, user: principal.user } : null;
   }
 
+  /** Cierra esta sesión y corta sus sockets (las demás sesiones del usuario siguen). */
   async logout(token: string): Promise<void> {
-    await this.db.query('DELETE FROM sessions WHERE token_hash = $1', [hashToken(token)]);
+    const sessionId = hashToken(token);
+    await this.db.query('DELETE FROM sessions WHERE token_hash = $1', [sessionId]);
+    this.bus.emit('session.revoked', { sessionId });
+  }
+
+  /** De las sesiones indicadas, las que siguen vigentes (el gateway corta los sockets de las demás). */
+  async validSessions(sessionIds: string[]): Promise<Set<string>> {
+    if (!sessionIds.length) return new Set();
+    const { rows } = await this.db.query<{ token_hash: string }>(
+      `SELECT s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.token_hash = ANY($1) AND s.expires_at > clock_timestamp() AND u.active`, [sessionIds]);
+    return new Set(rows.map((r) => r.token_hash));
   }
 
   /** Resuelve el token de la cookie en un usuario con sus permisos, o null si no hay sesión válida. */
@@ -105,6 +117,7 @@ export class AuthService {
     return {
       kind: 'user',
       user: { id: r.id, email: r.email, name: r.name, role: r.role, roleLabel: r.role_label, roleLocked: r.locked, agentId: r.agent_id },
+      sessionId: hashToken(token),
       permissions,
     };
   }
@@ -126,13 +139,15 @@ export class AuthService {
 
   /** Crea el primer administrador si la base no tiene usuarios. */
   async bootstrapAdmin(email: string, password: string): Promise<boolean> {
-    const { rows } = await this.db.query<{ n: number }>('SELECT count(*)::int AS n FROM users');
-    if (rows[0]!.n > 0) return false;
-    await this.db.query(
-      `INSERT INTO users (email, name, password_hash, role) VALUES ($1, 'Administrador', $2, 'admin')
-       ON CONFLICT DO NOTHING`,
-      [email, await hashPassword(password)]);
-    return true;
+    const hash = await hashPassword(password);
+    // Lock de la transacción: si arrancan varias instancias a la vez, solo una crea el admin.
+    return withTx(this.db, async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtext('ecomfy:bootstrap-admin'))");
+      const { rows } = await tx.query<{ n: number }>('SELECT count(*)::int AS n FROM users');
+      if (rows[0]!.n > 0) return false;
+      await tx.query(`INSERT INTO users (email, name, password_hash, role) VALUES ($1, 'Administrador', $2, 'admin')`, [email, hash]);
+      return true;
+    });
   }
 
   async listUsers(): Promise<UserRow[]> {
@@ -160,29 +175,37 @@ export class AuthService {
   }
 
   async updateUser(actor: Principal, id: string, input: UserInput): Promise<UserRow> {
-    const target = await this.getUser(id);
-    if (!target) throw new AuthError('user_not_found', 404);
     const self = actor.kind === 'user' && actor.user.id === id;
-    if (target.role === 'admin' && !this.isAdmin(actor)) throw new AuthError('admin_only', 403);
-    if (input.role !== undefined && input.role !== target.role) {
-      if (self) throw new AuthError('cannot_change_own_role', 400);
-      await this.assertRoleExists(input.role);
-      this.assertCanAssignRole(actor, input.role);
-    }
-    if (input.active === false && self) throw new AuthError('cannot_deactivate_self', 400);
-
-    const nextRole = input.role ?? target.role;
-    const nextAgent = input.agentId === undefined ? target.agent_id : input.agentId;
-    if (nextRole === 'agent' && !nextAgent) throw new AuthError('agent_required', 400);
-
-    const losesAdmin = target.role === 'admin' && target.active && (nextRole !== 'admin' || input.active === false);
+    // La propia contraseña se cambia con la actual (/api/auth/password): una sesión robada no basta.
+    if (self && input.password) throw new AuthError('use_change_password', 400);
+    if (self && input.active === false) throw new AuthError('cannot_deactivate_self', 400);
+    if (input.role !== undefined) await this.assertRoleExists(input.role);
     const passwordHash = input.password ? await hashPassword(input.password) : null;
+
+    let changed: { revoke: boolean } = { revoke: false };
     try {
-      await withTx(this.db, async (tx) => {
+      changed = await withTx(this.db, async (tx) => {
+        // El usuario se bloquea y se relee aquí: dos ediciones simultáneas no se pisan con datos viejos.
+        const { rows } = await tx.query<{ role: string; agent_id: string | null; active: boolean }>(
+          'SELECT role, agent_id, active FROM users WHERE id = $1 FOR UPDATE', [id]);
+        const target = rows[0];
+        if (!target) throw new AuthError('user_not_found', 404);
+        if (target.role === 'admin' && !this.isAdmin(actor)) throw new AuthError('admin_only', 403);
+        const nextRole = input.role ?? target.role;
+        if (nextRole !== target.role) {
+          if (self) throw new AuthError('cannot_change_own_role', 400);
+          this.assertCanAssignRole(actor, nextRole);
+        }
+        const nextAgent = input.agentId === undefined ? target.agent_id : input.agentId;
+        // Solo se exige el agente si cambia el rol o el vínculo: desactivar a un usuario siempre se puede.
+        if (nextRole === 'agent' && !nextAgent && (nextRole !== target.role || input.agentId !== undefined)) {
+          throw new AuthError('agent_required', 400);
+        }
+        const losesAdmin = target.role === 'admin' && target.active && (nextRole !== 'admin' || input.active === false);
         if (losesAdmin) {
           // Bloquea a los admins activos para que dos cambios simultáneos no dejen el sistema sin ninguno.
-          const { rows } = await tx.query<{ id: string }>("SELECT id FROM users WHERE role = 'admin' AND active FOR UPDATE");
-          if (rows.filter((r) => r.id !== id).length === 0) throw new AuthError('last_admin', 400);
+          const admins = await tx.query<{ id: string }>("SELECT id FROM users WHERE role = 'admin' AND active FOR UPDATE");
+          if (admins.rows.filter((r) => r.id !== id).length === 0) throw new AuthError('last_admin', 400);
         }
         await tx.query(
           `UPDATE users SET email = COALESCE($2, email), name = COALESCE($3, name),
@@ -190,14 +213,19 @@ export class AuthService {
                   active = COALESCE($7, active)
             WHERE id = $1`,
           [id, input.email ?? null, input.name ?? null, passwordHash, nextRole, nextAgent, input.active ?? null]);
+        return { revoke: input.active === false || nextRole !== target.role || !!passwordHash || nextAgent !== target.agent_id };
       });
     } catch (err) {
       throw err instanceof AuthError ? err : this.translateUniqueViolation(err);
     }
-    if (input.active === false || nextRole !== target.role || input.password || nextAgent !== target.agent_id) {
-      await this.revokeSessions(id);
-    }
+    if (changed.revoke) await this.revokeSessions(id);
     return (await this.getUser(id))!;
+  }
+
+  /** Un agente vinculado a un usuario lo atiende ese usuario: no se abre como consola demo. */
+  async agentHasUser(agentId: string): Promise<boolean> {
+    const { rowCount } = await this.db.query('SELECT 1 FROM users WHERE agent_id = $1', [agentId]);
+    return !!rowCount;
   }
 
   // ------------------------------------------------------------------ roles

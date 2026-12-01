@@ -182,7 +182,8 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
 
   // ------------------------------------------------------------ administración (panel)
   app.register(async (admin) => {
-    admin.get('/api/agents', guard('monitor:view', 'consoles:any'), async () => d.queries.listAgents());
+    // También para quien gestiona usuarios: necesita la lista para vincular un usuario a su agente.
+    admin.get('/api/agents', guard('monitor:view', 'consoles:any', 'users:manage'), async () => d.queries.listAgents());
 
     admin.post('/api/agents', guard('agents:manage'), async (req, reply) => {
       const body = parse(createAgentSchema, req.body, reply);
@@ -211,6 +212,9 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
     admin.post('/api/agents/:id/token', guard('consoles:any'), async (req, reply) => {
       const params = parse(idParams, req.params, reply);
       if (!params) return;
+      // Si el agente tiene usuario, lo atiende esa persona con su sesión: abrir su consola desde el
+      // panel sería suplantarla.
+      if (await d.auth.agentHasUser(params.id)) return reply.code(409).send({ error: 'agent_has_user' });
       const token = await d.agents.rotateToken(params.id);
       return token ? { token } : reply.code(404).send({ error: 'agent_not_found' });
     });

@@ -141,20 +141,20 @@ describe('autenticación y permisos', () => {
     }
   });
 
-  it('quien gestiona usuarios sin ser admin no puede crear admins ni tocar a un admin', async () => {
+  it('gestionar usuarios es solo del admin: no se puede dar a otro rol', async () => {
     ctx = await startApp();
-    await createUser({ email: 'sup@ecomfy.local', role: 'supervisor' });
-    await api('/api/roles/supervisor/permissions', { method: 'PUT', apiKey: true, body: { permissions: ['users:manage'] } });
-    try {
-      const sup = await login('sup@ecomfy.local', 'clave-segura-1');
-      const mkAdmin = await api('/api/users', { method: 'POST', cookie: sup, body: { email: 'y@ecomfy.local', name: 'Y', password: 'clave-segura-1', role: 'admin' } });
-      expect(mkAdmin.status).toBe(403);
-      const admins = ((await (await api('/api/users', { cookie: sup })).json()) as Array<{ id: string; role: string }>).filter((u) => u.role === 'admin');
-      const touch = await api(`/api/users/${admins[0]!.id}`, { method: 'PATCH', cookie: sup, body: { password: 'tomada-por-mi' } });
-      expect(touch.status).toBe(403);
-    } finally {
-      await api('/api/roles/supervisor/permissions', { method: 'PUT', apiKey: true, body: { permissions: ['monitor:view', 'simulator:use'] } });
-    }
+    const res = await api('/api/roles/supervisor/permissions', { method: 'PUT', apiKey: true, body: { permissions: ['users:manage'] } });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe('permission_admin_only');
+  });
+
+  it('la propia contraseña solo se cambia dando la actual, no editando el usuario', async () => {
+    ctx = await startApp();
+    const admin = await login(ADMIN.email, ADMIN.password);
+    const me = (await (await api('/api/auth/me', { cookie: admin })).json()).user;
+    const res = await api(`/api/users/${me.id}`, { method: 'PATCH', cookie: admin, body: { password: 'sin-la-actual' } });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe('use_change_password');
   });
 
   it('el último admin no se puede desactivar ni quitarse el rol', async () => {
@@ -179,13 +179,17 @@ describe('autenticación y permisos', () => {
     await waitUntil(() => !monitor.connected, 3_000, 'socket disconnected');
   });
 
-  it('abrir la consola demo de un agente no desconecta la sesión del usuario de ese agente', async () => {
+  it('un agente con usuario no se abre como consola demo, y rotar su token no corta la sesión de su usuario', async () => {
     ctx = await startApp();
-    const lia = await createAgent(ctx, 'Lía'); // consola demo: entra con token
+    const lia = await createAgent(ctx, 'Lía'); // entra con token, como una integración
     await createUser({ email: 'lia@ecomfy.local', role: 'agent', agentId: lia.id });
     const own = await sessionSocket(await login('lia@ecomfy.local', 'clave-segura-1'), 'agent');
 
-    expect((await api(`/api/agents/${lia.id}/token`, { method: 'POST', apiKey: true })).status).toBe(200);
+    const demo = await api(`/api/agents/${lia.id}/token`, { method: 'POST', apiKey: true });
+    expect(demo.status).toBe(409);
+    expect((await demo.json()).error).toBe('agent_has_user');
+
+    await ctx.app.agents.rotateToken(lia.id);
     await waitUntil(() => !lia.socket.connected, 3_000, 'token socket disconnected');
     expect(own.connected).toBe(true);
     // La consola propia sigue recibiendo llamadas.
@@ -214,5 +218,44 @@ describe('autenticación y permisos', () => {
     for (let i = 0; i < 11; i++) statuses.push((await attempt()).status);
     expect(statuses.slice(0, 10).every((s) => s === 401)).toBe(true);
     expect(statuses[10]).toBe(429);
+  });
+
+  it('cerrar sesión corta los sockets de esa sesión, pero no los de otra sesión del mismo usuario', async () => {
+    ctx = await startApp();
+    const a = await login(ADMIN.email, ADMIN.password);
+    const b = await login(ADMIN.email, ADMIN.password);
+    const sa = await sessionSocket(a, 'monitor');
+    const sb = await sessionSocket(b, 'monitor');
+    await api('/api/auth/logout', { method: 'POST', cookie: a });
+    await waitUntil(() => !sa.connected, 3_000, 'logged-out socket disconnected');
+    expect(sb.connected).toBe(true);
+  });
+
+  it('corta los sockets cuya sesión venció aunque no haya llegado ningún aviso', async () => {
+    ctx = await startApp();
+    const cookie = await login(ADMIN.email, ADMIN.password);
+    const s = await sessionSocket(cookie, 'monitor');
+    await ctx.app.db.query('UPDATE sessions SET expires_at = clock_timestamp() - interval \'1 second\'');
+    await (ctx.app.gateway as unknown as { dropExpiredSessions: () => Promise<void> }).dropExpiredSessions();
+    await waitUntil(() => !s.connected, 3_000, 'expired socket disconnected');
+  });
+
+  it('rechaza el WebSocket desde un origen que no está en CORS_ORIGIN', async () => {
+    ctx = await startApp();
+    const cookie = await login(ADMIN.email, ADMIN.password);
+    const evil = io(ctx.url, { auth: { role: 'monitor' }, extraHeaders: { cookie, origin: 'https://evil.example' }, transports: ['websocket'], reconnection: false, forceNew: true });
+    sockets.push(evil);
+    await expect(new Promise((resolve, reject) => { evil.once('connect', resolve); evil.once('connect_error', reject); })).rejects.toThrow();
+  });
+});
+
+describe('configuración de producción', () => {
+  it('no arranca con los secretos por defecto, salvo que se permita para la demo local', async () => {
+    const { loadConfig } = await import('../src/config.js');
+    expect(() => loadConfig({ NODE_ENV: 'production' })).toThrow(/ADMIN_API_KEY, WEBHOOK_SECRET, ADMIN_PASSWORD/);
+    expect(() => loadConfig({ NODE_ENV: 'production', ALLOW_DEV_DEFAULTS: 'true' })).not.toThrow();
+    expect(() => loadConfig({
+      NODE_ENV: 'production', ADMIN_API_KEY: 'k'.repeat(32), WEBHOOK_SECRET: 's'.repeat(32), ADMIN_PASSWORD: 'una-clave-real-larga',
+    })).not.toThrow();
   });
 });

@@ -6,8 +6,6 @@ COPY apps/api/package.json apps/api/
 COPY apps/web/package.json apps/web/
 RUN npm ci
 COPY apps/web apps/web
-ARG VITE_ADMIN_API_KEY=dev-admin-key-change-me
-ENV VITE_ADMIN_API_KEY=$VITE_ADMIN_API_KEY
 RUN npm run build -w apps/web
 
 FROM nginx:1.27-alpine

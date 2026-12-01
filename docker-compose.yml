@@ -35,6 +35,12 @@ services:
       CORS_ORIGIN: http://localhost:8080,http://localhost:5173
       ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key-change-me}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-webhook-secret-change-me}
+      # Primer administrador del panel (se crea si la base no tiene usuarios).
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@ecomfy.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin-dev-1234}
+      # Demo local: permite arrancar en modo producción con los secretos de desarrollo.
+      # En un despliegue real se quita y se definen ADMIN_API_KEY, WEBHOOK_SECRET y ADMIN_PASSWORD.
+      ALLOW_DEV_DEFAULTS: ${ALLOW_DEV_DEFAULTS:-true}
     ports: ["3000:3000"]
     depends_on:
       postgres: { condition: service_healthy }
@@ -44,8 +50,6 @@ services:
     build:
       context: .
       dockerfile: apps/web/Dockerfile
-      args:
-        VITE_ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-admin-key-change-me}
     ports: ["8080:80"]
     depends_on: [api]
 
