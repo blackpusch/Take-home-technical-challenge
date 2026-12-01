@@ -229,6 +229,7 @@ label.check input { width: auto; }
 .call-active .call-state { color: var(--live); }
 .call-from { font-size: 22px; font-weight: 700; font-stretch: 90%; }
 .countdown { font-size: 13px; color: var(--ringing); font-weight: 600; margin-top: 4px; }
+.live-timer { color: var(--live); font-weight: 600; }
 .timer { font-size: 13px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
 .call-active .timer { color: var(--live); }
 .call-idle .timer { color: var(--muted); }

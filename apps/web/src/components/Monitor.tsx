@@ -122,6 +122,9 @@ function CallsTable({ calls, agents }: { calls: Call[]; agents: Map<string, Agen
                 <th>Entró</th>
                 <th>Estado</th>
                 <th>Agente</th>
+                <th className="num" title="Tiempo con el agente: desde que el proveedor conectó la voz (o desde la asignación, si aún no conecta) hasta que colgaron">
+                  Duración
+                </th>
                 <th className="num">Hasta asignación</th>
                 <th className="num">Timbró</th>
                 <th className="num">Conexión proveedor</th>
@@ -131,6 +134,9 @@ function CallsTable({ calls, agents }: { calls: Call[]; agents: Map<string, Agen
             <tbody>
               {shown.map((c) => {
                 const ringEnd = c.assigned_at ?? c.ended_at ?? (c.status === 'ringing' ? now : null);
+                const live = c.status === 'assigned' || c.status === 'connected';
+                const talkStart = c.connected_at ?? c.assigned_at;
+                const talkEnd = c.ended_at ?? (live ? now : null);
                 return (
                   <tr key={c.id}>
                     <td>
@@ -144,6 +150,7 @@ function CallsTable({ calls, agents }: { calls: Call[]; agents: Map<string, Agen
                       {c.end_reason && <span className="sub">{c.end_reason.replaceAll('_', ' ')}</span>}
                     </td>
                     <td>{c.winner_agent_id ? agents.get(c.winner_agent_id)?.name ?? c.winner_agent_id.slice(0, 8) : '—'}</td>
+                    <td className={`num ${live ? 'live-timer' : ''}`}>{talkStart ? fmtClock(ms(talkStart, talkEnd)) : '—'}</td>
                     <td className="num">{fmtMs(ms(c.received_at, c.assigned_at))}</td>
                     <td className="num">{fmtMs(ms(c.ringing_at, ringEnd))}</td>
                     <td className="num">{fmtMs(ms(c.assigned_at, c.connected_at))}</td>
