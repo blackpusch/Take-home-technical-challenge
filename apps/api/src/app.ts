@@ -2,6 +2,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
+import { AuthService } from './auth/service.js';
 import type { Config } from './config.js';
 import { createPool, migrate, type Db } from './db/pool.js';
 import { AgentService } from './domain/agents.js';
@@ -16,6 +17,7 @@ import type { TelephonyProvider } from './telephony/provider.js';
 
 export interface App {
   http: FastifyInstance;
+  auth: AuthService;
   db: Db;
   engine: Engine;
   agents: AgentService;
@@ -57,6 +59,10 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   });
 
   const agents = new AgentService(db, bus);
+  const auth = new AuthService(db, bus, config.SESSION_TTL_HOURS * 3_600_000);
+  if (await auth.bootstrapAdmin(config.ADMIN_EMAIL, config.ADMIN_PASSWORD)) {
+    http.log.warn({ email: config.ADMIN_EMAIL }, 'created the first admin user; change its password after logging in');
+  }
   const queries = new Queries(db, presence, () => ({ txRetries: engine.txRetries }));
 
   await http.register(helmet);
@@ -65,7 +71,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   // legítima recibiría 429. Ya están protegidos por la firma HMAC.
   await http.register(rateLimit, { max: 6000, timeWindow: '1 minute', allowList: (req) => req.url.startsWith('/webhooks/') });
   await registerRoutes(http, {
-    config, engine, agents, queries,
+    config, engine, agents, queries, auth,
     providers: { [provider.name]: provider },
     health: async () => ({
       db: await db.query('SELECT 1').then(() => true, () => false),
@@ -73,7 +79,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
     }),
   });
 
-  const gateway = new Gateway(http.server, { config, db, bus, engine, agents, queries, presence, redis, log: http.log });
+  const gateway = new Gateway(http.server, { config, db, bus, engine, agents, queries, auth, presence, redis, log: http.log });
 
   let sweeper: NodeJS.Timeout | undefined;
   let sweeping: Promise<unknown> | undefined; // pasada en curso: close() la espera
@@ -85,7 +91,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
   }
 
   return {
-    http, db, engine, agents, queries, bus, gateway, provider,
+    http, auth, db, engine, agents, queries, bus, gateway, provider,
     close: async () => {
       if (sweeper) clearInterval(sweeper);
       await sweeping;
@@ -96,7 +102,7 @@ export async function buildApp(config: Config, opts: BuildOptions = {}): Promise
       await engine.idle(); // termina los despachos en curso antes de cerrar el pool
       await http.close();
       await db.end();
-      redis.disconnect();
+      await redis.quit().catch(() => undefined); // espera los comandos pendientes en vez de rechazarlos
     },
   };
 }

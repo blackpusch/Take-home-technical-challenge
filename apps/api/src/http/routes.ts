@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { clearSessionCookie, readCookie, SESSION_COOKIE, sessionCookie } from '../auth/cookies.js';
+import { can, isPermission, SYSTEM, type Permission, type Principal } from '../auth/permissions.js';
+import { AuthError, type AuthService } from '../auth/service.js';
 import type { Config } from '../config.js';
 import type { AgentService } from '../domain/agents.js';
 import type { Engine } from '../domain/engine.js';
@@ -14,6 +17,7 @@ interface Deps {
   engine: Engine;
   agents: AgentService;
   queries: Queries;
+  auth: AuthService;
   providers: Record<string, TelephonyProvider>;
   health: () => Promise<{ db: boolean; redis: boolean }>;
 }
@@ -22,6 +26,7 @@ declare module 'fastify' {
   interface FastifyRequest {
     rawBody?: string;
     agent?: AgentRow;
+    principal?: Principal;
   }
 }
 
@@ -57,6 +62,27 @@ function parse<T extends z.ZodTypeAny>(schema: T, value: unknown, reply: Fastify
   return result.data;
 }
 
+const email = z.string().trim().toLowerCase().email().max(200);
+const password = z.string().min(8).max(200);
+const loginSchema = z.object({ email, password: z.string().min(1).max(200) });
+const createUserSchema = z.object({
+  email,
+  name: z.string().trim().min(1).max(100),
+  password,
+  role: z.string().min(1).max(50),
+  agentId: z.string().uuid().nullable().optional(),
+});
+const updateUserSchema = z.object({
+  email: email.optional(),
+  name: z.string().trim().min(1).max(100).optional(),
+  password: password.optional(),
+  role: z.string().min(1).max(50).optional(),
+  agentId: z.string().uuid().nullable().optional(),
+  active: z.boolean().optional(),
+});
+const changePasswordSchema = z.object({ current: z.string().min(1).max(200), next: password });
+const rolePermissionsSchema = z.object({ permissions: z.array(z.string().refine(isPermission, 'unknown permission')).max(50) });
+
 function randomPhone() {
   return '+1' + String(2000000000 + Math.floor(Math.random() * 7999999999)).slice(0, 10);
 }
@@ -74,20 +100,56 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
     }
   });
 
-  const requireAdmin = async (req: FastifyRequest, reply: FastifyReply) => {
+  const sessionTtlMs = d.config.SESSION_TTL_HOURS * 3_600_000;
+
+  /**
+   * Quién hace la petición. La API key (cabecera x-api-key) es para integraciones y scripts y
+   * tiene todos los permisos; el panel usa la cookie de sesión del login.
+   */
+  const resolvePrincipal = async (req: FastifyRequest): Promise<Principal | null> => {
+    if (req.principal) return req.principal;
     const key = req.headers['x-api-key'];
-    if (typeof key !== 'string' || !safeEqual(key, d.config.ADMIN_API_KEY)) {
-      return reply.code(401).send({ error: 'unauthorized' });
-    }
+    if (typeof key === 'string') return safeEqual(key, d.config.ADMIN_API_KEY) ? SYSTEM : null;
+    const token = readCookie(req.headers.cookie, SESSION_COOKIE);
+    return token ? d.auth.principalForToken(token) : null;
   };
 
-  /** La identidad del agente sale de su token, nunca del cuerpo de la petición. */
+  /** preHandler que exige sesión y al menos uno de los permisos indicados. */
+  const guard = (...perms: Permission[]) => ({
+    preHandler: async (req: FastifyRequest, reply: FastifyReply) => {
+      const principal = await resolvePrincipal(req);
+      if (!principal) return reply.code(401).send({ error: 'unauthorized' });
+      if (perms.length && !perms.some((p) => can(principal, p))) return reply.code(403).send({ error: 'forbidden' });
+      req.principal = principal;
+    },
+  });
+
+  /**
+   * La identidad del agente sale de su token o de la sesión del usuario vinculado a él,
+   * nunca del cuerpo de la petición.
+   */
   const requireAgent = async (req: FastifyRequest, reply: FastifyReply) => {
     const header = req.headers.authorization ?? '';
-    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-    const agent = token ? await d.agents.findByToken(token) : null;
-    if (!agent) return reply.code(401).send({ error: 'unauthorized' });
+    if (header.startsWith('Bearer ')) {
+      const agent = await d.agents.findByToken(header.slice(7));
+      if (!agent) return reply.code(401).send({ error: 'unauthorized' });
+      req.agent = agent;
+      return;
+    }
+    const principal = await resolvePrincipal(req);
+    if (!principal) return reply.code(401).send({ error: 'unauthorized' });
+    if (principal.kind !== 'user' || !can(principal, 'console:own') || !principal.user.agentId) {
+      return reply.code(403).send({ error: 'forbidden' });
+    }
+    const agent = await d.agents.get(principal.user.agentId);
+    if (!agent) return reply.code(403).send({ error: 'forbidden' });
+    req.principal = principal;
     req.agent = agent;
+  };
+
+  const sendAuthError = (reply: FastifyReply, err: unknown) => {
+    if (err instanceof AuthError) return reply.code(err.status).send({ error: err.code });
+    throw err;
   };
 
   app.get('/health', async (_req, reply) => {
@@ -120,11 +182,9 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
 
   // ------------------------------------------------------------ administración (panel)
   app.register(async (admin) => {
-    admin.addHook('preHandler', requireAdmin);
+    admin.get('/api/agents', guard('monitor:view', 'consoles:any'), async () => d.queries.listAgents());
 
-    admin.get('/api/agents', async () => d.queries.listAgents());
-
-    admin.post('/api/agents', async (req, reply) => {
+    admin.post('/api/agents', guard('agents:manage'), async (req, reply) => {
       const body = parse(createAgentSchema, req.body, reply);
       if (!body) return;
       const { agent, token } = await d.agents.create(body);
@@ -132,7 +192,7 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
       return reply.code(201).send({ agent: (await d.agents.get(agent.id)) ?? agent, token });
     });
 
-    admin.patch('/api/agents/:id', async (req, reply) => {
+    admin.patch('/api/agents/:id', guard('agents:manage'), async (req, reply) => {
       const params = parse(idParams, req.params, reply);
       const body = params && parse(updateAgentSchema, req.body, reply);
       if (!params || !body) return;
@@ -147,30 +207,31 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
       return agent;
     });
 
-    admin.post('/api/agents/:id/token', async (req, reply) => {
+    // Emite un token para abrir la consola de ese agente desde el panel (demo de varios agentes).
+    admin.post('/api/agents/:id/token', guard('consoles:any'), async (req, reply) => {
       const params = parse(idParams, req.params, reply);
       if (!params) return;
       const token = await d.agents.rotateToken(params.id);
       return token ? { token } : reply.code(404).send({ error: 'agent_not_found' });
     });
 
-    admin.get('/api/calls', async (req) => {
+    admin.get('/api/calls', guard('monitor:view'), async (req) => {
       const q = req.query as { limit?: string; campaign?: string };
       const limit = Math.min(1000, Math.max(1, Number(q.limit ?? 100) || 100));
       return d.queries.listCalls(limit, q.campaign?.slice(0, 100));
     });
 
-    admin.get('/api/integrity', async () => d.queries.integrity());
+    admin.get('/api/integrity', guard('monitor:view'), async () => d.queries.integrity());
 
-    admin.get('/api/calls/:id', async (req, reply) => {
+    admin.get('/api/calls/:id', guard('monitor:view'), async (req, reply) => {
       const params = parse(idParams, req.params, reply);
       if (!params) return;
       return (await d.queries.getCall(params.id)) ?? reply.code(404).send({ error: 'call_not_found' });
     });
 
-    admin.get('/api/events', async () => d.queries.recentEvents(200));
+    admin.get('/api/events', guard('monitor:view'), async () => d.queries.recentEvents(200));
 
-    admin.get('/api/metrics', async (req) => {
+    admin.get('/api/metrics', guard('monitor:view'), async (req) => {
       // Un valor no numérico (?window=abc) cae en 60 en vez de llegar como NaN a la consulta.
       const requested = Number((req.query as { window?: string }).window ?? 60);
       const minutes = Number.isFinite(requested) ? Math.min(1440, Math.max(1, Math.floor(requested))) : 60;
@@ -178,8 +239,8 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
     });
 
     // Simulador: hace las veces del webhook del proveedor (mismo pipeline, sin firma HMAC
-    // porque la petición ya viene autenticada con la API key de administración).
-    admin.post('/api/simulator/calls', async (req, reply) => {
+    // porque la petición ya viene autenticada y con el permiso simulator:use).
+    admin.post('/api/simulator/calls', guard('simulator:use'), async (req, reply) => {
       const body = parse(simulateSchema, req.body, reply);
       if (!body) return;
       const results = await Promise.all(
@@ -202,7 +263,7 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
       return reply.code(201).send(results.flat());
     });
 
-    admin.post('/api/simulator/calls/:id/hangup', async (req, reply) => {
+    admin.post('/api/simulator/calls/:id/hangup', guard('simulator:use'), async (req, reply) => {
       const params = parse(idParams, req.params, reply);
       if (!params) return;
       const found = await d.queries.getCall(params.id);
@@ -217,8 +278,90 @@ export async function registerRoutes(app: FastifyInstance, d: Deps) {
     });
   });
 
+  // ------------------------------------------------------------ autenticación
+  app.post('/api/auth/login', {
+    // Límite propio, mucho más bajo que el global: frena los intentos de adivinar contraseñas.
+    config: { rateLimit: { max: 10, timeWindow: '1 minute' } },
+  }, async (req, reply) => {
+    const body = parse(loginSchema, req.body, reply);
+    if (!body) return;
+    const session = await d.auth.login(body.email, body.password);
+    if (!session) return reply.code(401).send({ error: 'invalid_credentials' });
+    req.log.info({ userId: session.user.id }, 'login');
+    return reply.header('set-cookie', sessionCookie(session.token, sessionTtlMs, d.config.COOKIE_SECURE)).send({ user: session.user });
+  });
+
+  app.post('/api/auth/logout', async (req, reply) => {
+    const token = readCookie(req.headers.cookie, SESSION_COOKIE);
+    if (token) await d.auth.logout(token);
+    return reply.header('set-cookie', clearSessionCookie(d.config.COOKIE_SECURE)).send({ ok: true });
+  });
+
+  app.get('/api/auth/me', guard(), async (req) => {
+    const p = req.principal!;
+    return { user: p.kind === 'user' ? p.user : null, system: p.kind === 'system', permissions: [...p.permissions].sort() };
+  });
+
+  app.post('/api/auth/password', guard(), async (req, reply) => {
+    const p = req.principal!;
+    if (p.kind !== 'user') return reply.code(400).send({ error: 'not_a_user' });
+    const body = parse(changePasswordSchema, req.body, reply);
+    if (!body) return;
+    try {
+      await d.auth.changeOwnPassword(p.user.id, body.current, body.next);
+    } catch (err) {
+      return sendAuthError(reply, err);
+    }
+    // Cambiar la contraseña cierra todas las sesiones, también esta.
+    return reply.header('set-cookie', clearSessionCookie(d.config.COOKIE_SECURE)).send({ ok: true });
+  });
+
+  // ------------------------------------------------------------ usuarios y roles
+  app.register(async (users) => {
+    users.get('/api/users', guard('users:manage'), async () => d.auth.listUsers());
+
+    users.post('/api/users', guard('users:manage'), async (req, reply) => {
+      const body = parse(createUserSchema, req.body, reply);
+      if (!body) return;
+      try {
+        return reply.code(201).send(await d.auth.createUser(req.principal!, body));
+      } catch (err) {
+        return sendAuthError(reply, err);
+      }
+    });
+
+    users.patch('/api/users/:id', guard('users:manage'), async (req, reply) => {
+      const params = parse(idParams, req.params, reply);
+      const body = params && parse(updateUserSchema, req.body, reply);
+      if (!params || !body) return;
+      try {
+        return await d.auth.updateUser(req.principal!, params.id, body);
+      } catch (err) {
+        return sendAuthError(reply, err);
+      }
+    });
+
+    users.get('/api/roles', guard('users:manage', 'roles:manage'), async () => ({
+      roles: await d.auth.listRoles(),
+      permissions: d.auth.catalog(),
+    }));
+
+    users.put('/api/roles/:role/permissions', guard('roles:manage'), async (req, reply) => {
+      const { role } = req.params as { role: string };
+      const body = parse(rolePermissionsSchema, req.body, reply);
+      if (!body) return;
+      try {
+        await d.auth.setRolePermissions(role, body.permissions as Permission[]);
+      } catch (err) {
+        return sendAuthError(reply, err);
+      }
+      return { ok: true };
+    });
+  });
+
   // ------------------------------------------------------------ acciones del agente (REST)
   // Equivalentes a los eventos de socket, para integraciones o clientes sin WebSocket.
+  // Se autentican con el token del agente (Bearer) o con la sesión del usuario vinculado a él.
   app.register(async (agentApi) => {
     agentApi.addHook('preHandler', requireAgent);
 

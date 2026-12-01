@@ -4,6 +4,9 @@ import { createAdapter } from '@socket.io/redis-adapter';
 import type { Redis } from 'ioredis';
 import type { FastifyBaseLogger } from 'fastify';
 import { z } from 'zod';
+import { readCookie, SESSION_COOKIE } from '../auth/cookies.js';
+import { can, type Principal } from '../auth/permissions.js';
+import type { AuthService } from '../auth/service.js';
 import type { Config } from '../config.js';
 import type { Db } from '../db/pool.js';
 import type { AgentService } from '../domain/agents.js';
@@ -24,6 +27,7 @@ interface Deps {
   engine: Engine;
   agents: AgentService;
   queries: Queries;
+  auth: AuthService;
   presence: Presence;
   redis: Redis;
   log: FastifyBaseLogger;
@@ -86,24 +90,60 @@ export class Gateway {
     this.pending.add(p);
   }
 
+  /**
+   * Autoriza el socket al conectarse. Formas de entrar:
+   * - monitor: con la API key (integraciones) o con una sesión que tenga monitor:view;
+   * - agent: con el token del agente (demo e integraciones) o con la sesión del usuario vinculado
+   *   al agente y el permiso console:own.
+   * socket.data.via guarda cómo entró, para revocar solo lo que corresponde.
+   */
   private async authenticate(socket: Socket) {
     const auth = socket.handshake.auth as { role?: string; apiKey?: string; token?: string };
+    const session = await this.sessionPrincipal(socket);
+    if (session?.kind === 'user') {
+      socket.data.userId = session.user.id;
+      socket.data.userRole = session.user.role;
+    }
     if (auth.role === 'monitor') {
-      if (!auth.apiKey || !safeEqual(auth.apiKey, this.d.config.ADMIN_API_KEY)) throw new Error('unauthorized');
       socket.data.role = 'monitor';
+      if (auth.apiKey) {
+        if (!safeEqual(auth.apiKey, this.d.config.ADMIN_API_KEY)) throw new Error('unauthorized');
+        socket.data.via = 'apikey';
+        return;
+      }
+      if (!can(session ?? undefined, 'monitor:view')) throw new Error('unauthorized');
+      socket.data.via = 'session';
       return;
     }
-    if (auth.role === 'agent' && auth.token) {
-      const agent = await this.d.agents.findByToken(auth.token);
-      if (!agent) throw new Error('unauthorized');
+    if (auth.role === 'agent') {
       socket.data.role = 'agent';
-      socket.data.agentId = agent.id;
+      if (auth.token) {
+        const agent = await this.d.agents.findByToken(auth.token);
+        if (!agent) throw new Error('unauthorized');
+        socket.data.agentId = agent.id;
+        socket.data.via = 'token';
+        return;
+      }
+      if (session?.kind !== 'user' || !can(session, 'console:own') || !session.user.agentId) throw new Error('unauthorized');
+      socket.data.agentId = session.user.agentId;
+      socket.data.via = 'session';
       return;
     }
     throw new Error('unauthorized');
   }
 
+  private async sessionPrincipal(socket: Socket): Promise<Principal | null> {
+    const token = readCookie(socket.handshake.headers.cookie, SESSION_COOKIE);
+    return token ? this.d.auth.principalForToken(token) : null;
+  }
+
+
   private async onConnection(socket: Socket) {
+    // Salas para revocar de una vez, en esta y en las demás instancias (adaptador de Redis):
+    // por usuario (sesiones cerradas), por rol (permisos cambiados) y por token de agente (token rotado).
+    if (socket.data.userId) await socket.join(`user:${socket.data.userId}`);
+    if (socket.data.via === 'session' && socket.data.userRole) await socket.join(`role:${socket.data.userRole}`);
+    if (socket.data.via === 'token') await socket.join(`agent-token:${socket.data.agentId}`);
     if (socket.data.role === 'monitor') {
       await socket.join('monitor');
       return;
@@ -210,8 +250,15 @@ export class Gateway {
         this.scheduleMetrics();
       }),
       bus.on('agent.token_rotated', ({ agentId }) => {
-        // Con el adaptador de Redis también cierra los sockets conectados a otras instancias.
-        this.io.in(`agent:${agentId}`).disconnectSockets(true);
+        // Solo los sockets que entraron con el token anterior; la sesión del usuario del agente sigue.
+        this.io.in(`agent-token:${agentId}`).disconnectSockets(true);
+      }),
+      bus.on('user.sessions_revoked', ({ userId }) => {
+        this.io.in(`user:${userId}`).disconnectSockets(true);
+      }),
+      bus.on('role.updated', ({ role }) => {
+        // Se reconectan y se vuelven a autorizar con los permisos nuevos del rol.
+        this.io.in(`role:${role}`).disconnectSockets(true);
       }),
       bus.on('event.logged', (event) => {
         this.io.to('monitor').emit('event', event);
@@ -255,7 +302,8 @@ export class Gateway {
     await new Promise<void>((resolve) => this.io.close(() => resolve()));
     // io.close() desconecta los sockets pero no espera a sus manejadores: se esperan aquí.
     while (this.pending.size) await Promise.allSettled([...this.pending]);
-    this.pubClient?.disconnect();
-    this.subClient?.disconnect();
+    // quit() espera las respuestas pendientes (io.close() no espera a que el adaptador termine de
+    // cancelar sus suscripciones); disconnect() las rechazaba como "Connection is closed".
+    await Promise.all([this.pubClient?.quit(), this.subClient?.quit()].map((p) => p?.catch(() => undefined)));
   }
 }

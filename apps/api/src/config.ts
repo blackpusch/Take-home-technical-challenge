@@ -12,8 +12,16 @@ const schema = z.object({
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
 
   // Secretos. Los valores por defecto solo sirven para desarrollo local.
+  /** Clave para integraciones y scripts (cabecera x-api-key). El panel usa login con sesión. */
   ADMIN_API_KEY: z.string().min(16).default('dev-admin-key-change-me'),
   WEBHOOK_SECRET: z.string().min(16).default('dev-webhook-secret-change-me'),
+
+  // Autenticación. El primer administrador se crea al arrancar si la base no tiene usuarios.
+  ADMIN_EMAIL: z.string().email().default('admin@ecomfy.local'),
+  ADMIN_PASSWORD: z.string().min(8).default('admin-dev-1234'),
+  SESSION_TTL_HOURS: z.coerce.number().positive().default(12),
+  /** Marca la cookie de sesión como Secure. Actívalo cuando el panel se sirva por HTTPS. */
+  COOKIE_SECURE: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
 
   // Ciclo de vida (ver docs/DESIGN.md).
   RING_TIMEOUT_MS: z.coerce.number().int().positive().default(20_000),
