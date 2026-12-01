@@ -229,6 +229,9 @@ label.check input { width: auto; }
 .call-active .call-state { color: var(--live); }
 .call-from { font-size: 22px; font-weight: 700; font-stretch: 90%; }
 .countdown { font-size: 13px; color: var(--ringing); font-weight: 600; margin-top: 4px; }
+.timer { font-size: 13px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+.call-active .timer { color: var(--live); }
+.call-idle .timer { color: var(--muted); }
 .call-card .actions, .form .actions { display: flex; gap: 8px; margin-top: 8px; }
 .call-card .actions button { flex: 1; }
 .call-active button { margin-top: 8px; justify-self: start; }

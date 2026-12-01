@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
-  adminFetch, AGENT_STATUS_LABEL, fmtMs, fmtPct, fmtTime, ms, STATUS_LABEL,
+  adminFetch, AGENT_STATUS_LABEL, agentStateLabel, fmtClock, fmtMs, fmtPct, fmtTime, ms, STATUS_LABEL,
   type Agent, type Call, type CallStatus, type Integrity, type LoggedEvent, type Metrics,
 } from '../api';
 
@@ -166,6 +166,8 @@ function CallsTable({ calls, agents }: { calls: Call[]; agents: Map<string, Agen
 }
 
 function AgentsTable({ agents }: { agents: Agent[] }) {
+  // El panel se vuelve a dibujar cada segundo (useMonitor), así que el contador avanza solo.
+  const now = Date.now();
   return (
     <section className="panel agents" aria-labelledby="agents-title">
       <header className="panel-head">
@@ -180,6 +182,9 @@ function AgentsTable({ agents }: { agents: Agent[] }) {
               <tr>
                 <th>Agente</th>
                 <th>Estado</th>
+                <th className="num" title="Cuánto lleva en el estado actual: en llamada desde que la tomó, en espera desde que quedó disponible">
+                  Tiempo en el estado
+                </th>
                 <th className="num" title="Ofertas que le llegaron">Recibidas</th>
                 <th className="num">Aceptadas</th>
                 <th className="num" title="Rechazadas por el agente, más perdidas por desconexión o por vencer el timbre">
@@ -199,6 +204,14 @@ function AgentsTable({ agents }: { agents: Agent[] }) {
                     <span className={`dot ${a.online ? 'dot-on' : 'dot-off'}`} aria-hidden="true" />
                     {AGENT_STATUS_LABEL[a.status]}
                     {!a.online && a.status !== 'offline' && <span className="sub">sin conexión</span>}
+                  </td>
+                  <td className="num nowrap">
+                    {a.status === 'offline' || !a.status_changed_at ? '—' : (
+                      <>
+                        {fmtClock(now - new Date(a.status_changed_at).getTime())}
+                        <span className="sub">{agentStateLabel(a.status, !!a.active_call_id)}</span>
+                      </>
+                    )}
                   </td>
                   <td className="num">{a.offers_received ?? 0}</td>
                   <td className="num">{a.accepted ?? 0}</td>

@@ -33,6 +33,8 @@ export interface Agent {
   status: AgentStatus;
   campaigns: string[];
   products: string[];
+  /** Desde cuándo está en su estado actual (al tomar una llamada coincide con la asignación). */
+  status_changed_at?: string;
   online?: boolean;
   offers_received?: number;
   accepted?: number;
@@ -84,6 +86,8 @@ export interface Offer {
   status: CallStatus;
   ringingAt: string | null;
   ringDeadline: string | null;
+  assignedAt?: string | null;
+  connectedAt?: string | null;
 }
 
 export async function adminFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -143,6 +147,24 @@ export function fmtMs(value: number | null | undefined): string {
   if (value < 1000) return `${Math.round(value)} ms`;
   if (value < 60_000) return `${(value / 1000).toFixed(1)} s`;
   return `${Math.floor(value / 60_000)} min ${Math.round((value % 60_000) / 1000)} s`;
+}
+
+/** Duración como reloj (mm:ss o h:mm:ss), para contadores que avanzan cada segundo. */
+export function fmtClock(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return '—';
+  const total = Math.max(0, Math.floor(value / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mmss = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  return h ? `${h}:${mmss}` : mmss;
+}
+
+/** Cómo se llama el tiempo que lleva un agente en su estado actual. */
+export function agentStateLabel(status: AgentStatus, onCall: boolean): string {
+  if (status === 'busy') return onCall ? 'En llamada' : 'Ocupado';
+  if (status === 'available') return 'En espera';
+  return 'Desconectado';
 }
 
 export function fmtTime(iso: string | null | undefined): string {

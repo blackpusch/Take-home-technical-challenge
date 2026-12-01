@@ -41,6 +41,8 @@ function offerView(call: CallRow) {
     status: call.status,
     ringingAt: call.ringing_at,
     ringDeadline: call.ring_deadline,
+    assignedAt: call.assigned_at,
+    connectedAt: call.connected_at,
   };
 }
 

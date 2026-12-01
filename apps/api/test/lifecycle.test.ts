@@ -22,6 +22,8 @@ describe('ciclo de vida de la llamada', () => {
 
     const claim = await ana.claim(callId);
     expect(claim.ok).toBe(true);
+    // La consola recibe cuándo se asignó, para mostrar cuánto lleva en llamada.
+    expect(new Date(claim.call.assignedAt).getTime()).toBeGreaterThan(0);
     expect(await getAgentStatus(ctx, ana.id)).toBe('busy');
 
     // El proveedor simulado confirma el puente por webhook unos milisegundos después.

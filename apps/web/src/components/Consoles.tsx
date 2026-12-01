@@ -1,7 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { Socket } from 'socket.io-client';
 import {
-  adminFetch, agentSocket, AGENT_STATUS_LABEL, fmtMs, REASON_LABEL, STATUS_LABEL,
+  adminFetch, agentSocket, AGENT_STATUS_LABEL, fmtClock, fmtMs, REASON_LABEL, STATUS_LABEL,
   type Agent, type AgentStatus, type Offer,
 } from '../api';
 
@@ -23,6 +23,7 @@ const AgentConsole = forwardRef<ConsoleHandle, { agent: Agent; onClose: () => vo
   const socketRef = useRef<Socket | null>(null);
   const [state, setState] = useState<'connecting' | 'online' | 'offline'>('connecting');
   const [status, setStatus] = useState<AgentStatus>(agent.status);
+  const [statusSince, setStatusSince] = useState<string | undefined>(agent.status_changed_at);
   const [offers, setOffers] = useState<Offer[]>([]);
   const [active, setActive] = useState<Offer | null>(null);
   const [feedback, setFeedback] = useState<ClaimFeedback | null>(null);
@@ -43,10 +44,14 @@ const AgentConsole = forwardRef<ConsoleHandle, { agent: Agent; onClose: () => vo
         socket.on('disconnect', () => setState('offline'));
         socket.on('agent.sync', (sync: { agent: Agent; offers: Offer[]; activeCall: Offer | null }) => {
           setStatus(sync.agent.status);
+          setStatusSince(sync.agent.status_changed_at);
           setOffers(sync.offers);
           setActive(sync.activeCall);
         });
-        socket.on('agent.updated', (a: Agent) => setStatus(a.status));
+        socket.on('agent.updated', (a: Agent) => {
+          setStatus(a.status);
+          setStatusSince(a.status_changed_at);
+        });
         socket.on('call.offer', (offer: Offer) => {
           socket?.emit('offer.delivered', { callId: offer.callId });
           setOffers((prev) => [...prev.filter((o) => o.callId !== offer.callId), offer]);
@@ -107,6 +112,9 @@ const AgentConsole = forwardRef<ConsoleHandle, { agent: Agent; onClose: () => vo
 
   const offer = offers[0];
   const remaining = offer?.ringDeadline ? Math.max(0, new Date(offer.ringDeadline).getTime() - now) : null;
+  const elapsed = (since?: string | null) => (since ? now - new Date(since).getTime() : null);
+  const onCallFor = elapsed(active?.assignedAt);
+  const waitingFor = status === 'available' ? elapsed(statusSince) : null;
 
   return (
     <article className={`console console-${status}`} aria-label={`Consola de ${agent.name}`}>
@@ -132,6 +140,7 @@ const AgentConsole = forwardRef<ConsoleHandle, { agent: Agent; onClose: () => vo
           <p className="call-state">{STATUS_LABEL[active.status]}</p>
           <p className="call-from">{active.from}</p>
           <p className="sub">{active.campaign}, {active.product}</p>
+          {onCallFor !== null && <p className="timer">En llamada {fmtClock(onCallFor)}</p>}
           <button className="danger" onClick={() => void hangup()}>Colgar</button>
         </div>
       ) : offer ? (
@@ -148,6 +157,7 @@ const AgentConsole = forwardRef<ConsoleHandle, { agent: Agent; onClose: () => vo
       ) : (
         <div className="call-card call-idle">
           <p>{status === 'available' ? 'Esperando llamadas.' : 'Ponte disponible para recibir llamadas.'}</p>
+          {waitingFor !== null && <p className="timer">En espera {fmtClock(waitingFor)}</p>}
         </div>
       )}
 
